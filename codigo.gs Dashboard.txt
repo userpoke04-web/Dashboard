@@ -1,0 +1,2358 @@
+const SPREADSHEET_ID = '11RtL6W5XP0cQpSHJw_KpG674rirfi6AW_gzlAI1WVUg'; // ← TU ID DE GOOGLE SHEETS
+const EMAIL_ALERTAS = '';     // ← Email para alertas
+
+/* === MODIFICADO v7 / v22: columnas reales de las hojas reporte === */
+const CONFIG_HOJAS = {
+  'Reporte Visitas PDV': {
+    filtros: [
+      { col: "BC's", label: '🏛️ BC' },
+      { col: 'DISTRITO', label: '📍 Distrito' },
+      { col: 'ESTADO DIRECTRIZ', label: '📊 Estado Directriz' },
+      { col: 'ESTADO CHECK IN OUT', label: '✅ Estado Check In/Out' },
+      { col: 'ESTADO ACTIVACION', label: '⚡ Estado Activación' },
+      { col: 'ESTADO FINAL', label: '🏁 Estado Final' }
+    ]
+  },
+  'Reporte PDV>=5': {
+    filtros: [
+      { col: 'BC', label: '🏛️ BC' },
+      { col: 'DISTRITO', label: '📍 Distrito' },
+      { col: 'POLITICA OK/NOK', label: '📋 Política' },
+      { col: 'PLAN 5G', label: '📶 Plan 5G' },
+      { col: 'ACT_TOTAL_AUTO', label: '⚡ Activaciones' },
+    ]
+  },
+  'Reporte PDV Nuevos': {
+    filtros: [
+      { col: 'PDV NUEVOS / ANTIGUOS', label: '🆕 Nuevo/Antiguo' },
+      { col: 'TIPO DE PDV', label: '🏷️ Tipo de PDV' }
+    ]
+  },
+  'Reporte MNP': {
+    filtros: [
+      { col: 'BC', label: '🏛️ BC' },
+      { col: 'AC', label: '👤 AC' }
+    ]
+  }
+};
+
+/* ============================================================
+   TABLA DE CONTRAPRESTACIÓN POR TIPO DE PDV
+   ============================================================ */
+const CONTRAPRESTACION_PDV = [
+  { match: 'ZONA 5',    valorVisita: 100, metaBipay: 30, bonoBipay: 20, metaVisita: 4 },
+  { match: 'PLATINIUM', valorVisita: 100, metaBipay: 35, bonoBipay: 25, metaVisita: 6 },
+  { match: 'PRIME',     valorVisita: 100, metaBipay: 30, bonoBipay: 20, metaVisita: 6 },
+  { match: 'TIPO 9',    valorVisita: 100, metaBipay: 30, bonoBipay: 20, metaVisita: 6 },
+  { match: 'ORO',       valorVisita: 60,  metaBipay: 20, bonoBipay: 15, metaVisita: 4 },
+  { match: 'PLATA',     valorVisita: 40,  metaBipay: 5,  bonoBipay: 7,  metaVisita: 2 },
+  { match: 'BRONCE',    valorVisita: 20,  metaBipay: 3,  bonoBipay: 5,  metaVisita: 2 },
+  { match: 'TIPO 5',    valorVisita: 20,  metaBipay: 3,  bonoBipay: 5,  metaVisita: 2 },
+  { match: 'TIPO 7',    valorVisita: 0,   metaBipay: 0,  bonoBipay: 0,  metaVisita: 1 }
+];
+
+function obtenerContraprestacion(tipoPDV) {
+  const t = String(tipoPDV || '').toUpperCase();
+  for (const c of CONTRAPRESTACION_PDV) {
+    if (t.indexOf(c.match) >= 0) return c;
+  }
+  return null;
+}
+
+/* ============================================================
+   AVANCE BIPAY desde la hoja base BIPAY
+   ============================================================ */
+const BIPAY_MONTO_MINIMO = 5;
+const BIPAY_COLS = { year: 0, month: 1, channel: 5, hasCashIn: 33, amount: 34 };
+
+function obtenerAvanceBipayMap() {
+  const cache = CacheService.getScriptCache();
+  const cached = cache.get('avanceBipayMap');
+  if (cached) {
+    try { return JSON.parse(cached); } catch (e) {}
+  }
+  const map = {};
+  try {
+    const ss = SpreadsheetApp.openById(SPREADSHEET_ID);
+    const data = leerDataHoja(ss, HOJAS_BASE.bipay);
+    if (!data || data.length < 2) return map;
+    let maxY = 0, maxM = 0;
+    for (let i = 1; i < data.length; i++) {
+      const y = Number(data[i][BIPAY_COLS.year]);
+      const m = Number(data[i][BIPAY_COLS.month]);
+      if (!isNaN(y) && !isNaN(m) && (y > maxY || (y === maxY && m > maxM))) { maxY = y; maxM = m; }
+    }
+    for (let i = 1; i < data.length; i++) {
+      const row = data[i];
+      if (Number(row[BIPAY_COLS.year]) !== maxY || Number(row[BIPAY_COLS.month]) !== maxM) continue;
+      if (String(row[BIPAY_COLS.hasCashIn]).trim() !== '1') continue;
+      const monto = Number(row[BIPAY_COLS.amount]);
+      if (isNaN(monto) || monto < BIPAY_MONTO_MINIMO) continue;
+      const cod = String(row[BIPAY_COLS.channel] || '').trim();
+      if (cod === '') continue;
+      map[cod] = (map[cod] || 0) + 1;
+    }
+    cache.put('avanceBipayMap', JSON.stringify(map), 600);
+  } catch (e) { console.error('avanceBipayMap:', e); }
+  return map;
+}
+
+/* ============================================================
+   === v25: AUTOACTIVA clasificada (sub_type K + mnp M) ===
+   Prepaid / Postpaid + MNP
+   - total: filas del canal en el mes
+   - prepaidNoMnp, prepaidMnp, postpaidNoMnp, postpaidMnp
+   - prepaid = prepaidNoMnp + prepaidMnp
+   - postpaid = postpaidNoMnp + postpaidMnp
+   - mnp = prepaidMnp + postpaidMnp
+   - mnpOPost = mnp + postpaidNoMnp  (cualquier MNP o cualquier post)
+   ============================================================ */
+function autoInfoVacio() {
+  return {
+    total: 0,
+    prepaidNoMnp: 0,
+    prepaidMnp: 0,
+    postpaidNoMnp: 0,
+    postpaidMnp: 0,
+    prepaid: 0,
+    postpaid: 0,
+    mnp: 0,
+    mnpOPost: 0
+  };
+}
+
+function obtenerMapaAutoactiva(yearFiltro, monthFiltro) {
+  const cache = CacheService.getScriptCache();
+  const yKey = yearFiltro || 'AUTO';
+  const mKey = monthFiltro || 'AUTO';
+  const cacheKey = 'autoactivaV25_' + yKey + '_' + mKey;
+  const cached = cache.get(cacheKey);
+  if (cached) {
+    try { return JSON.parse(cached); } catch (e) {}
+  }
+
+  const resultado = { year: Number(yearFiltro) || 0, month: Number(monthFiltro) || 0, porCanal: {} };
+  try {
+    const ss = SpreadsheetApp.openById(SPREADSHEET_ID);
+    const data = leerDataHoja(ss, HOJAS_BASE.autoactiva);
+    if (!data || data.length < 2) return resultado;
+
+    const h = data[0];
+    const cYear = buscarColHeader(h, 'year');
+    const cMonth = buscarColHeader(h, 'month');
+    const cChannel = buscarColHeader(h, 'channel_code');
+    // Col K ~ sub_type, Col M ~ mnp (se buscan por nombre; fallback a índices 10 y 12)
+    let cSub = buscarColHeader(h, 'sub_type');
+    if (cSub < 0) cSub = buscarColHeader(h, 'subtype');
+    if (cSub < 0) cSub = buscarColHeader(h, 'sub type');
+    if (cSub < 0 && h.length > 10) cSub = 10; // K
+    let cMnp = buscarColHeader(h, 'mnp');
+    if (cMnp < 0 && h.length > 12) cMnp = 12; // M
+
+    if (cYear < 0 || cMonth < 0 || cChannel < 0) return resultado;
+
+    let targetY = Number(yearFiltro) || 0;
+    let targetM = Number(monthFiltro) || 0;
+
+    if (!targetY || !targetM) {
+      for (let i = 1; i < data.length; i++) {
+        const y = Number(data[i][cYear]);
+        const m = Number(data[i][cMonth]);
+        if (!isNaN(y) && !isNaN(m) && (y > targetY || (y === targetY && m > targetM))) {
+          targetY = y;
+          targetM = m;
+        }
+      }
+    }
+
+    resultado.year = targetY;
+    resultado.month = targetM;
+
+    for (let i = 1; i < data.length; i++) {
+      const row = data[i];
+      const y = Number(row[cYear]);
+      const m = Number(row[cMonth]);
+      if (y !== targetY || m !== targetM) continue;
+      const cod = String(row[cChannel] || '').trim();
+      if (cod === '') continue;
+
+      if (!resultado.porCanal[cod]) resultado.porCanal[cod] = autoInfoVacio();
+      const info = resultado.porCanal[cod];
+      info.total++;
+
+      const sub = String(cSub >= 0 ? row[cSub] : '').trim().toLowerCase();
+      const mnpRaw = String(cMnp >= 0 ? row[cMnp] : '').trim().toUpperCase();
+      const esMnp = (mnpRaw === 'MNP');
+      const esPrepaid = (sub.indexOf('prepaid') >= 0 || sub.indexOf('prepago') >= 0);
+      const esPostpaid = (sub.indexOf('postpaid') >= 0 || sub.indexOf('postpago') >= 0);
+
+      if (esPrepaid && esMnp) info.prepaidMnp++;
+      else if (esPrepaid) info.prepaidNoMnp++;
+      else if (esPostpaid && esMnp) info.postpaidMnp++;
+      else if (esPostpaid) info.postpaidNoMnp++;
+      // filas sin sub_type reconocible: solo suman a total (ya contado)
+    }
+
+    for (const cod in resultado.porCanal) {
+      const info = resultado.porCanal[cod];
+      info.prepaid = info.prepaidNoMnp + info.prepaidMnp;
+      info.postpaid = info.postpaidNoMnp + info.postpaidMnp;
+      info.mnp = info.prepaidMnp + info.postpaidMnp;
+      // MNP/Post autoactiva: cualquier MNP o cualquier postpago
+      info.mnpOPost = info.mnp + info.postpaidNoMnp;
+    }
+
+    cache.put(cacheKey, JSON.stringify(resultado), 600);
+  } catch (e) {
+    console.error('obtenerMapaAutoactiva:', e);
+  }
+  return resultado;
+}
+
+function calcularAutoactivaNeto(totalAutoactiva, preN, postN) {
+  const total = Math.max(0, Number(totalAutoactiva) || 0);
+  const cubierto = Math.max(0, Number(preN) || 0) + Math.max(0, Number(postN) || 0);
+  return Math.max(0, total - cubierto);
+}
+
+/** Contadores combinados regular + autoactiva (v26: sin doble conteo).
+ *  neto = max(0, auto.total - regulares)
+ *  ACT TOTAL / actTotal = regulares + neto
+ *  Lo clasificado de AUTOACTIVA solo aporta en proporción al neto.
+ */
+function combinarActivaciones(aReg, autoInfo) {
+  const a = aReg || { total: 0, lnPre: 0, mnpPre: 0, post: 0, postMnp: 0, plan5g: 0 };
+  const au = autoInfo || autoInfoVacio();
+
+  const regTotal = a.total || 0;
+  const autoBruto = au.total || 0;
+  const autoNeto = Math.max(0, autoBruto - regTotal);
+  // factor: qué parte del bruto AUTOACTIVA es realmente "extra"
+  const factor = (autoBruto > 0) ? (autoNeto / autoBruto) : 0;
+
+  const prepagoReg = (a.lnPre || 0) + (a.mnpPre || 0);
+  const mnpOPostReg = (a.mnpPre || 0) + (a.post || 0);
+
+  const prepagoAutoExtra = Math.round((au.prepaid || 0) * factor);
+  const mnpOPostAutoExtra = Math.round((au.mnpOPost || 0) * factor);
+
+  return {
+    prepagoTotal: prepagoReg + prepagoAutoExtra,
+    mnpOPost: mnpOPostReg + mnpOPostAutoExtra,
+    actTotal: regTotal + autoNeto,
+    autoTotal: autoBruto,
+    autoNeto: autoNeto,
+    autoMnpOPost: Math.round((au.mnpOPost || 0) * factor),
+    autoPrepaid: prepagoAutoExtra,
+    factor: factor
+  };
+}
+
+/* ============================================================
+   CONTRAPRESTACIÓN DE VISITAS PDV
+   ============================================================ */
+function calcularContraVisitas(row, cols, avanceBipayMap) {
+  const conf = cols.tipo >= 0 ? obtenerContraprestacion(row[cols.tipo]) : null;
+  const valorVisita = conf ? conf.valorVisita : 0;
+  const metaBipay = conf ? conf.metaBipay : 0;
+  const bonoBipay = conf ? conf.bonoBipay : 0;
+
+  const estFinal = cols.final >= 0 ? String(row[cols.final] || '').trim().toUpperCase() : '';
+  const contraVisita = (estFinal === 'OK') ? valorVisita : 0;
+
+  let bipayNum = NaN;
+  if (cols.bipay >= 0 && row[cols.bipay] !== '' && row[cols.bipay] !== null && row[cols.bipay] !== undefined) {
+    const n = Number(row[cols.bipay]);
+    if (!isNaN(n)) bipayNum = n;
+  }
+  if (isNaN(bipayNum) && avanceBipayMap && cols.codigo >= 0) {
+    const cod = String(row[cols.codigo] || '').trim();
+    bipayNum = avanceBipayMap[cod] || 0;
+  }
+
+  let estadoBipay = cols.estadoBipay >= 0 ? String(row[cols.estadoBipay] || '').trim().toUpperCase() : '';
+  if (estadoBipay === '') {
+    if (!isNaN(bipayNum) && metaBipay > 0) estadoBipay = (bipayNum >= metaBipay) ? 'OK' : 'NOK';
+    else estadoBipay = 'PENDIENTE';
+  }
+
+  let contraBipay = NaN;
+  if (cols.contraBipay >= 0 && row[cols.contraBipay] !== '' && row[cols.contraBipay] !== null && row[cols.contraBipay] !== undefined) {
+    const n = Number(row[cols.contraBipay]);
+    if (!isNaN(n)) contraBipay = n;
+  }
+  if (isNaN(contraBipay)) contraBipay = (estadoBipay === 'OK') ? bonoBipay : 0;
+
+  return {
+    contraVisita: contraVisita,
+    metaBipay: conf ? metaBipay : '',
+    avanceBipay: isNaN(bipayNum) ? '' : bipayNum,
+    estadoBipay: estadoBipay,
+    contraBipay: contraBipay,
+    contraGlobal: contraVisita + contraBipay
+  };
+}
+
+const UMBRALES = {
+  'Reporte Visitas PDV': { okMinimo: 0.50, nokMaximo: 0.40 },
+  'Reporte PDV>=5': { cumpleMinimo: 0.60, ventasMinimo: 100 },
+  'Reporte PDV Nuevos': { prepagoMinimo: 5, postpagoMinimo: 3 }
+};
+
+function doGet(e) {
+  return HtmlService.createHtmlOutputFromFile('Index')
+    .setTitle('Dashboard Canal PDV - LAMBR')
+    .setXFrameOptionsMode(HtmlService.XFrameOptionsMode.ALLOWALL);
+}
+
+/* ============================================================
+   DETECTAR Y COMBINAR HEADERS
+   ============================================================ */
+function detectarHeaderRow(data) {
+  for (let r = 0; r < Math.min(data.length, 15); r++) {
+    for (let c = 0; c < data[r].length; c++) {
+      const val = String(data[r][c] || '').toUpperCase().trim();
+      if (val === 'GERENCIA') return r;
+    }
+  }
+  return -1;
+}
+
+function combinarHeaders(data, headerRow) {
+  if (headerRow < 0) headerRow = 0;
+  const numCols = data[0] ? data[0].length : 0;
+  const headers = [];
+
+  for (let c = 0; c < numCols; c++) {
+    let titulo = data[headerRow][c];
+    titulo = (titulo === null || titulo === undefined) ? '' : String(titulo).trim();
+    if (titulo === '') {
+      for (let r = headerRow - 1; r >= 0 && titulo === ''; r--) {
+        const v = data[r][c];
+        if (v !== null && v !== undefined && String(v).trim() !== '') {
+          titulo = String(v).trim();
+        }
+      }
+    }
+    headers.push({
+      index: c,
+      nombre: titulo,
+      partes: [titulo]
+    });
+  }
+  return headers;
+}
+
+function findCol(headers, name) {
+  if (!name || name === '') return -1;
+  const busqueda = name.toUpperCase().trim();
+
+  let h = headers.find(h => h.nombre.toUpperCase().trim() === busqueda);
+  if (h) return h.index;
+
+  h = headers.find(h => h.partes.some(p => p.toUpperCase().trim() === busqueda));
+  if (h) return h.index;
+
+  h = headers.find(h => h.nombre.toUpperCase().includes(busqueda));
+  if (h) return h.index;
+
+  h = headers.find(h => h.partes.some(p => p.toUpperCase().includes(busqueda)));
+  if (h) return h.index;
+
+  return -1;
+}
+
+function pasaFiltros(row, filtros, colsExtra) {
+  for (const colIdx in filtros) {
+    const filtroValor = filtros[colIdx];
+    let numVal = NaN;
+    let val = '';
+
+    if (colIdx === 'ACT_TOTAL_AUTO' && colsExtra) {
+      const a = colsExtra.colActN >= 0 ? (Number(row[colsExtra.colActN]) || 0) : 0;
+      const au = colsExtra.colAuto >= 0 ? (Number(row[colsExtra.colAuto]) || 0) : 0;
+      numVal = a + au;
+      val = String(numVal);
+    } else {
+      val = row[colIdx] ? String(row[colIdx]).trim() : '';
+      numVal = Number(val);
+    }
+
+    if (filtroValor.indexOf('>=') === 0) {
+      const limite = Number(filtroValor.substring(2));
+      if (isNaN(numVal) || numVal < limite) return false;
+    } else if (filtroValor.indexOf('-') > 0 && !isNaN(Number(filtroValor.split('-')[0]))) {
+      const partes = filtroValor.split('-');
+      const min = Number(partes[0]), max = Number(partes[1]);
+      if (isNaN(numVal) || numVal < min || numVal > max) return false;
+    } else if (filtroValor === '0' && val !== '' && !isNaN(numVal)) {
+      if (numVal !== 0) return false;
+    } else if (val !== filtroValor) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function construirMapaFiltros(headers, filtrosAdicionales) {
+  const filtros = {};
+  if (filtrosAdicionales) {
+    try {
+      const fa = JSON.parse(filtrosAdicionales);
+      for (const key in fa) {
+        if (fa[key] && fa[key] !== 'TODOS') {
+          if (key === 'ACT_TOTAL_AUTO') {
+            filtros['ACT_TOTAL_AUTO'] = String(fa[key]).trim();
+            continue;
+          }
+          const colIndex = findCol(headers, key);
+          if (colIndex >= 0) filtros[colIndex] = String(fa[key]).trim();
+        }
+      }
+    } catch (e) {}
+  }
+  return filtros;
+}
+
+function pasaBusqueda(row, colCodigo, busqueda) {
+  if (!busqueda || busqueda === '' || colCodigo < 0) return true;
+  const val = row[colCodigo] ? String(row[colCodigo]).trim().toUpperCase() : '';
+  return val.indexOf(String(busqueda).trim().toUpperCase()) >= 0;
+}
+
+function obtenerHojas() {
+  const ss = SpreadsheetApp.openById(SPREADSHEET_ID);
+  regenerarSiVacia(ss);
+  const sheets = ss.getSheets();
+  return sheets.map(s => s.getName());
+}
+
+var _DATA_HOJAS = null;
+function leerDataHoja(ss, nombre) {
+  if (!_DATA_HOJAS) _DATA_HOJAS = {};
+  if (!(nombre in _DATA_HOJAS)) {
+    const sheet = ss.getSheetByName(nombre);
+    _DATA_HOJAS[nombre] = sheet ? sheet.getDataRange().getValues() : null;
+  }
+  return _DATA_HOJAS[nombre];
+}
+
+/* ============================================================
+   HUELLA DE BASE Y AUTO-REGENERACIÓN
+   ============================================================ */
+function huellaBase(ss) {
+  const partes = [];
+  for (const k in HOJAS_BASE) {
+    const nombre = HOJAS_BASE[k];
+    const s = ss.getSheetByName(nombre);
+    if (!s) { partes.push(nombre + ':-'); continue; }
+    const lr = s.getLastRow();
+    let p = nombre + ':' + lr;
+    if (nombre === HOJAS_BASE.excepciones && lr > 0) {
+      try {
+        const valsE = s.getRange(1, 1, lr, Math.max(s.getLastColumn(), 1)).getValues();
+        let lenE = 0;
+        for (const rE of valsE) for (const cE of rE) lenE += String(cE).length;
+        p += ':' + lenE;
+      } catch (e) {}
+    }
+    if (nombre === HOJAS_BASE.visitas && lr > 1) {
+      let cReg = 13;
+      try {
+        const head = s.getRange(1, 1, Math.min(lr, 15), Math.max(s.getLastColumn(), 13)).getValues();
+        const hRow = encontrarFilaHeader(head, ['Fecha de visita', 'Tipo de canal']);
+        if (hRow >= 0) {
+          const c = buscarColHeader(head[hRow], 'Registrado');
+          if (c >= 0) cReg = c + 1;
+        } else {
+          console.log('huellaBase: no se encontró encabezado en VISITAS; usando columna M por defecto');
+        }
+      } catch (e) {}
+      try {
+        const col = s.getRange(1, cReg, lr, 1).getValues();
+        let len = 0, primero = '', ultimo = '';
+        for (let i = 0; i < col.length; i++) {
+          const v = String(col[i][0]);
+          len += v.length;
+          if (!primero && v) primero = v;
+          if (v) ultimo = v;
+        }
+        p += ':' + len + ':' + primero + ':' + ultimo;
+      } catch (e) {}
+    }
+    partes.push(p);
+  }
+  return partes.join('|');
+}
+
+function huellaBaseCacheada(ss) {
+  try {
+    const cache = CacheService.getScriptCache();
+    const c = cache.get('huellaBaseActual');
+    if (c) return c;
+    const h = huellaBase(ss);
+    cache.put('huellaBaseActual', h, 60);
+    return h;
+  } catch (e) { return huellaBase(ss); }
+}
+
+function regenerarSiVacia(ss, forzar) {
+  const reportes = ['Reporte Visitas PDV', 'Reporte PDV>=5', 'Reporte MNP', 'Reporte Mapa'];
+  function faltaAlguno() {
+    for (const nombre of reportes) {
+      const s = ss.getSheetByName(nombre);
+      if (!s || s.getLastRow() < 2) return nombre;
+    }
+    return null;
+  }
+  if (!forzar && triggerRegenActivo() && !faltaAlguno()) return false;
+  let props = null;
+  try { props = PropertiesService.getScriptProperties(); } catch (e) {}
+  let huella = '';
+  try { huella = huellaBaseCacheada(ss); } catch (e) {}
+  const cambioBase = !!(props && huella && props.getProperty('huellaBase') !== huella);
+  const cambioReglas = !!(props && props.getProperty('versionReglas') !== String(VERSION_REGLAS));
+  if (!faltaAlguno() && !cambioBase && !cambioReglas) return false;
+
+  let lock = null;
+  try { lock = LockService.getScriptLock(); } catch (e) {}
+  const tieneLock = lock ? lock.tryLock(30000) : true;
+  if (!tieneLock) {
+    console.log('Otra ejecución está regenerando los reportes; se leerá en el próximo intento.');
+    return false;
+  }
+  try {
+    const falta = faltaAlguno();
+    let huella2 = '';
+    try { huella2 = huellaBaseCacheada(ss); } catch (e) {}
+    const cambio2 = !!(props && huella2 && props.getProperty('huellaBase') !== huella2);
+    const cambioReglas2 = !!(props && props.getProperty('versionReglas') !== String(VERSION_REGLAS));
+    if (!falta && !cambio2 && !cambioReglas2) return false;
+    console.log(falta ? ('Reporte vacío detectado (' + falta + '): regenerando desde la base...')
+      : (cambioReglas2 ? 'Reglas de cálculo actualizadas (v' + VERSION_REGLAS + '): regenerando reportes...'
+        : 'Base modificada desde la última generación: regenerando reportes...'));
+    procesarBase();
+    return true;
+  } finally {
+    try { lock.releaseLock(); } catch (e) {}
+  }
+}
+
+function triggerRegenActivo() {
+  try {
+    return PropertiesService.getScriptProperties().getProperty('triggerRegen') === '1';
+  } catch (e) { return false; }
+}
+
+function regenerarDesdeTrigger() {
+  try { PropertiesService.getScriptProperties().setProperty('triggerRegen', '1'); } catch (e) {}
+  const ss = SpreadsheetApp.openById(SPREADSHEET_ID);
+  regenerarSiVacia(ss, true);
+}
+
+function instalarTriggerRegeneracion() {
+  let borrados = 0;
+  ScriptApp.getProjectTriggers().forEach(function(t) {
+    if (t.getHandlerFunction() === 'regenerarDesdeTrigger') { ScriptApp.deleteTrigger(t); borrados++; }
+  });
+  ScriptApp.newTrigger('regenerarDesdeTrigger').timeBased().everyMinutes(REGEN_TRIGGER_MIN).create();
+  try { PropertiesService.getScriptProperties().setProperty('triggerRegen', '1'); } catch (e) {}
+  const ss = SpreadsheetApp.openById(SPREADSHEET_ID);
+  regenerarSiVacia(ss, true);
+  return 'Reloj instalado: los reportes se recalcularán solos cada ' + REGEN_TRIGGER_MIN +
+         ' minutos (relojes anteriores borrados: ' + borrados + ').';
+}
+
+function desinstalarTriggerRegeneracion() {
+  let borrados = 0;
+  ScriptApp.getProjectTriggers().forEach(function(t) {
+    if (t.getHandlerFunction() === 'regenerarDesdeTrigger') { ScriptApp.deleteTrigger(t); borrados++; }
+  });
+  try { PropertiesService.getScriptProperties().setProperty('triggerRegen', '0'); } catch (e) {}
+  return 'Reloj desinstalado (' + borrados + ' borrados). El dashboard vuelve a recalcular al abrirse.';
+}
+
+function asegurarTriggerRegeneracion() {
+  try {
+    const props = PropertiesService.getScriptProperties();
+    if (props.getProperty('triggerRegen') === '1') return;
+    instalarTriggerRegeneracion();
+  } catch (e) {
+    console.log('No se pudo instalar el reloj: ' + e);
+  }
+}
+
+function obtenerVersionDatos() {
+  try {
+    const ss = SpreadsheetApp.openById(SPREADSHEET_ID);
+    return { version: VERSION_REGLAS + '.' + hashCorto(huellaBaseCacheada(ss)) };
+  } catch (e) { return { error: String(e && e.message || e) }; }
+}
+
+/* ============================================================
+   RESUMEN POR AC
+   ============================================================ */
+function obtenerResumenAC() {
+  const ss = SpreadsheetApp.openById(SPREADSHEET_ID);
+  regenerarSiVacia(ss);
+  const resumen = {};
+
+  function asegurar(g) {
+    if (!resumen[g]) resumen[g] = {
+      bc: '', gerencia: g, metaDir: 0, avanceDir: 0, metaPDV5: 0, avancePDV5: 0,
+      contraVisita: 0, contraBipay: 0, contraGlobal: 0
+    };
+    return resumen[g];
+  }
+
+  let data = leerDataHoja(ss, 'Reporte Visitas PDV');
+  if (data) {
+    const hr = detectarHeaderRow(data);
+    if (hr >= 0 && data.length > hr + 1) {
+      const headers = combinarHeaders(data, hr);
+      const cGer = findCol(headers, 'GERENCIA');
+      const cBC = findCol(headers, "BC's");
+      const cMeta = findCol(headers, 'META DIRECTRIZ');
+      const cAvance = findCol(headers, 'AVANCE DIRECTRIZ');
+      const cContraV = findCol(headers, 'CONTRAPRESTACION VISITA');
+      const cContraB = findCol(headers, 'CONTRAPRESTACION BIPAY');
+      const cContraG = findCol(headers, 'CONTRAPRESTACION GLOBAL');
+      for (let i = hr + 1; i < data.length; i++) {
+        const row = data[i];
+        if (row.every(c => c === '' || c === null || c === undefined)) continue;
+        const g = (cGer >= 0 && row[cGer]) ? String(row[cGer]).trim() : '';
+        if (g === '') continue;
+        const r = asegurar(g);
+        if (r.bc === '' && cBC >= 0 && row[cBC]) r.bc = String(row[cBC]).trim();
+        if (cMeta >= 0 && !isNaN(Number(row[cMeta]))) r.metaDir += Number(row[cMeta]);
+        if (cAvance >= 0 && !isNaN(Number(row[cAvance]))) r.avanceDir += Number(row[cAvance]);
+        const bip = cContraB >= 0 ? (Number(row[cContraB]) || 0) : 0;
+        const glob = cContraG >= 0 ? (Number(row[cContraG]) || 0) : 0;
+        const vis = cContraV >= 0 ? (Number(row[cContraV]) || 0) : Math.max(0, glob - bip);
+        r.contraBipay += bip;
+        r.contraGlobal += glob;
+        r.contraVisita += vis;
+      }
+    }
+  }
+
+  data = leerDataHoja(ss, 'Reporte PDV>=5');
+  if (data) {
+    const hr = detectarHeaderRow(data);
+    if (hr >= 0 && data.length > hr + 1) {
+      const headers = combinarHeaders(data, hr);
+      const cGer = findCol(headers, 'GERENCIA');
+      const cBC = findCol(headers, 'BC');
+      const cPol = findCol(headers, 'POLITICA OK/NOK');
+      for (let i = hr + 1; i < data.length; i++) {
+        const row = data[i];
+        if (row.every(c => c === '' || c === null || c === undefined)) continue;
+        const g = (cGer >= 0 && row[cGer]) ? String(row[cGer]).trim() : '';
+        if (g === '') continue;
+        const r = asegurar(g);
+        if (r.bc === '' && cBC >= 0 && row[cBC]) r.bc = String(row[cBC]).trim();
+        r.metaPDV5++;
+        if (cPol >= 0 && String(row[cPol]).trim().toUpperCase() === 'OK') r.avancePDV5++;
+      }
+    }
+  }
+
+  return Object.keys(resumen).sort().map(function(k) { return resumen[k]; });
+}
+
+function tokenAC(val) {
+  const t = String(val || '')
+    .replace(/[\u200B-\u200D\uFEFF]/g, '')
+    .trim()
+    .toUpperCase();
+  if (!t) return '';
+
+  // Casos típicos: "AC_RICHARDCA_LAM - APELLIDOS NOMBRES"
+  //                "AC RICHARDCA LAM - ..."
+  //                "AC_RICHARDCA_LAM"
+  let m = t.match(/AC[_\s\-]*[A-Z0-9]+[_\s\-]*LAM\b/);
+  if (m) {
+    // Normaliza a AC_XXXX_LAM
+    return m[0]
+      .replace(/[\s\-]+/g, '_')
+      .replace(/_+/g, '_')
+      .replace(/^AC_?/, 'AC_')
+      .replace(/_?LAM$/, '_LAM');
+  }
+
+  // Fallback: texto antes del guión " - "
+  const antes = t.split(/\s*[-–—]\s*/)[0].trim();
+  m = antes.match(/AC[_\s\-]*[A-Z0-9]+[_\s\-]*LAM\b/);
+  if (m) {
+    return m[0]
+      .replace(/[\s\-]+/g, '_')
+      .replace(/_+/g, '_')
+      .replace(/^AC_?/, 'AC_')
+      .replace(/_?LAM$/, '_LAM');
+  }
+  return antes; // último recurso
+}
+
+function obtenerGerencias(nombreHoja) {
+  if (nombreHoja === 'Reporte MNP') {
+    const p = parsearMNP();
+    if (!p) return [];
+    const acs = new Set();
+    p.filas.forEach(function(r) {
+      if (String(r[0]).toUpperCase() === 'TOTAL') return;
+      const ac = String(r[1] || '').trim();
+      if (ac !== '') acs.add(ac);
+    });
+    return Array.from(acs).sort();
+  }
+  const ss = SpreadsheetApp.openById(SPREADSHEET_ID);
+  regenerarSiVacia(ss);
+  const data = leerDataHoja(ss, nombreHoja);
+  if (!data || data.length < 2) return [];
+  const headerRow = detectarHeaderRow(data);
+  if (headerRow < 0) return [];
+  const headers = combinarHeaders(data, headerRow);
+  const colGerencia = findCol(headers, 'GERENCIA');
+  if (colGerencia < 0) return [];
+  const gerencias = new Set();
+  for (let i = headerRow + 1; i < data.length; i++) {
+    const row = data[i];
+    for (let c = 0; c < row.length; c++) {
+      const bruto = row[c];
+      if (bruto === null || bruto === undefined || String(bruto).trim() === '') continue;
+      const tok = tokenAC(bruto);
+      if (tok) gerencias.add(tok);
+      if (c === colGerencia) gerencias.add(String(bruto).trim());
+    }
+  }
+  return Array.from(gerencias).sort();
+}
+
+function obtenerValoresUnicos(nombreHoja, nombreColumna) {
+  if (nombreHoja === 'Reporte MNP') {
+    const p = parsearMNP();
+    if (!p) return [];
+    const col = findCol(p.columnas, nombreColumna);
+    if (col < 0) return [];
+    const vals = new Set();
+    p.filas.forEach(function(r) {
+      if (String(r[0]).toUpperCase() === 'TOTAL') return;
+      const v = String(r[col] || '').trim();
+      if (v !== '') vals.add(v);
+    });
+    return Array.from(vals).sort();
+  }
+  const ss = SpreadsheetApp.openById(SPREADSHEET_ID);
+  regenerarSiVacia(ss);
+  const data = leerDataHoja(ss, nombreHoja);
+  if (!data || data.length < 2) return [];
+  const headerRow = detectarHeaderRow(data);
+  if (headerRow < 0) return [];
+  const headers = combinarHeaders(data, headerRow);
+  if (nombreColumna === 'ACT_TOTAL_AUTO') {
+    const cActN = findCol(headers, 'ACT MES N');
+    const cAuto = findCol(headers, 'AUTOACTIVA');
+    const vals = new Set();
+    for (let i = headerRow + 1; i < data.length; i++) {
+      const a = cActN >= 0 ? (Number(data[i][cActN]) || 0) : 0;
+      const au = cAuto >= 0 ? (Number(data[i][cAuto]) || 0) : 0;
+      vals.add(String(a + au));
+    }
+    return Array.from(vals).sort(function(x, y) { return Number(x) - Number(y); });
+  }
+  const colIndex = findCol(headers, nombreColumna);
+  if (colIndex < 0) return [];
+  const valores = new Set();
+  for (let i = headerRow + 1; i < data.length; i++) {
+    const val = data[i][colIndex];
+    if (val !== null && val !== undefined && String(val).trim() !== '') valores.add(String(val).trim());
+  }
+  return Array.from(valores).sort();
+}
+
+function obtenerDatosHoja(nombreHoja, gerenciaFiltro, filtrosAdicionales, busqueda) {
+  if (nombreHoja === 'Reporte MNP') {
+    return obtenerDatosMNP(gerenciaFiltro, filtrosAdicionales, busqueda);
+  }
+  const ss = SpreadsheetApp.openById(SPREADSHEET_ID);
+  regenerarSiVacia(ss);
+  const data = leerDataHoja(ss, nombreHoja);
+  if (!data) return { columnas: [], datos: [], error: 'Hoja no encontrada: ' + nombreHoja };
+  if (data.length < 2) return { columnas: [], datos: [], error: 'Hoja vacia (sin base para regenerarla)' };
+  const headerRow = detectarHeaderRow(data);
+  if (headerRow < 0) return { columnas: [], datos: [], error: 'No se encontro columna GERENCIA en ' + nombreHoja };
+  const headers = combinarHeaders(data, headerRow);
+  const colGerencia = findCol(headers, 'GERENCIA');
+  const colCodigo = findCol(headers, 'CODIGO');
+  const filtros = construirMapaFiltros(headers, filtrosAdicionales);
+  const datos = [];
+  for (let i = headerRow + 1; i < data.length; i++) {
+    const row = data[i];
+    if (row.every(cell => cell === '' || cell === null || cell === undefined)) continue;
+    if (gerenciaFiltro && gerenciaFiltro !== 'TODAS' && colGerencia >= 0) {
+      const valGerencia = row[colGerencia] ? String(row[colGerencia]).trim() : '';
+      if (valGerencia !== gerenciaFiltro) continue;
+    }
+    if (!pasaFiltros(row, filtros)) continue;
+    if (!pasaBusqueda(row, colCodigo, busqueda)) continue;
+    datos.push(row);
+  }
+  if (nombreHoja === 'Reporte Visitas PDV') {
+    return transformarVisitasContra(headers, datos);
+  }
+  return { columnas: headers, datos: datos };
+}
+
+function transformarVisitasContra(headers, datos) {
+  const cols = {
+    tipo: findCol(headers, 'TIPO DE PDV'),
+    codigo: findCol(headers, 'CODIGO'),
+    final: findCol(headers, 'ESTADO FINAL'),
+    bipay: findCol(headers, 'BIPAY CASH IN'),
+    estadoBipay: findCol(headers, 'ESTADO BIPAY'),
+    contraBipay: findCol(headers, 'CONTRAPRESTACION BIPAY')
+  };
+  const colFinal = cols.final >= 0 ? cols.final : headers.length - 1;
+  const avanceMap = obtenerAvanceBipayMap();
+
+  const nuevosHeaders = [];
+  headers.forEach(function(h) {
+    if (h.index <= colFinal) {
+      nuevosHeaders.push({ index: h.index, nombre: h.nombre, partes: h.partes });
+    }
+  });
+  let idx = nuevosHeaders.length;
+  ['CONTRAPRESTACION VISITA', 'META BIPAY', 'AVANCE BIPAY', 'ESTADO BIPAY',
+   'CONTRAPRESTACION BIPAY', 'CONTRAPRESTACION GLOBAL'].forEach(function(n) {
+    nuevosHeaders.push({ index: idx, nombre: n, partes: [n] });
+    idx++;
+  });
+
+  const nuevasFilas = datos.map(function(row) {
+    const c = calcularContraVisitas(row, cols, avanceMap);
+    const base = [];
+    for (let i = 0; i <= colFinal; i++) base.push(row[i]);
+    base.push(c.contraVisita);
+    base.push(c.metaBipay);
+    base.push(c.avanceBipay);
+    base.push(c.estadoBipay);
+    base.push(c.contraBipay);
+    base.push(c.contraGlobal);
+    return base;
+  });
+
+  return { columnas: nuevosHeaders, datos: nuevasFilas };
+}
+
+/* ============================================================
+   REPORTE MNP
+   ============================================================ */
+function parsearMNP() {
+  const ss = SpreadsheetApp.openById(SPREADSHEET_ID);
+  regenerarSiVacia(ss);
+  const data = leerDataHoja(ss, 'Reporte MNP');
+  if (!data || data.length < 2) return null;
+
+  let hRow = -1;
+  for (let r = 0; r < Math.min(data.length, 10); r++) {
+    const joined = data[r].map(function(v) { return String(v || '').toUpperCase(); }).join('|');
+    if (joined.indexOf('BRANCH') >= 0 && joined.indexOf('MNP PRE') >= 0) { hRow = r; break; }
+  }
+  if (hRow < 0) return null;
+
+  const nombres = ['BC', 'AC',
+    'MNP PRE N-1', 'MNP PRE N', 'MNP PRE DIF', 'MNP PRE % DELTA',
+    'MNP POST N-1', 'MNP POST N', 'MNP POST DIF', 'MNP POST % DELTA',
+    'TOTAL N-1', 'TOTAL N', 'TOTAL DIF', 'TOTAL % DELTA'];
+  const columnas = nombres.map(function(n, i) {
+    return { index: i, nombre: n, partes: [n] };
+  });
+
+  const filasBC = [];
+  const filasAC = [];
+  let totalesAC = null;
+  for (let r = hRow + 1; r < data.length; r++) {
+    const row = data[r];
+    if (row.every(function(c) { return c === '' || c === null || c === undefined; })) continue;
+    const celdas = [1, 2, 3].map(function(i) { return String(row[i] || '').trim(); });
+    const up = celdas.map(function(v) { return v.toUpperCase(); });
+    if (up.indexOf('BRANCH') >= 0) continue;
+
+    let bc = '', ac = '';
+    celdas.forEach(function(v) {
+      if (/^AC[_\-\s]/i.test(v)) ac = v;
+      else if (/^LAM/i.test(v)) bc = v;
+    });
+    if (!bc) bc = celdas[1] || celdas[0];
+    if (!ac) ac = celdas[2] || '';
+    if (!bc && !ac) continue;
+
+    const valores = [];
+    for (let c = 4; c <= 15; c++) valores.push(row[c] !== undefined ? row[c] : '');
+
+    if (up.indexOf('TOTAL') >= 0 || ac.toUpperCase() === 'TOTAL' || bc.toUpperCase() === 'TOTAL') {
+      totalesAC = ['TOTAL', ''].concat(valores);
+      filasAC.push(totalesAC);
+      continue;
+    }
+    filasAC.push([bc, ac].concat(valores));
+  }
+  return {
+    columnas: columnas,
+    filas: filasAC.slice(),
+    filasBC: filasBC,
+    filasAC: filasAC,
+    totalesBC: totalesAC,
+    totalesAC: totalesAC
+  };
+}
+
+function obtenerDatosMNP(gerenciaFiltro, filtrosAdicionales, busqueda) {
+  const p = parsearMNP();
+  if (!p) return { columnas: [], datos: [], error: 'No se encontro la hoja Reporte MNP o su encabezado' };
+  const filtros = construirMapaFiltros(p.columnas, filtrosAdicionales);
+  const hayBusqueda = busqueda && String(busqueda).trim() !== '';
+  const b = hayBusqueda ? String(busqueda).trim().toUpperCase() : '';
+
+  function filtrarLista(lista) {
+    const datos = [];
+    for (const row of lista) {
+      const esTotal = String(row[0]).toUpperCase() === 'TOTAL';
+      if (esTotal) {
+        if ((gerenciaFiltro && gerenciaFiltro !== 'TODAS') ||
+            Object.keys(filtros).length > 0 || hayBusqueda) continue;
+        datos.push(row);
+        continue;
+      }
+      if (gerenciaFiltro && gerenciaFiltro !== 'TODAS') {
+        if (String(row[1]).trim() !== gerenciaFiltro) continue;
+      }
+      if (!pasaFiltros(row, filtros)) continue;
+      if (hayBusqueda) {
+        if (String(row[0]).toUpperCase().indexOf(b) < 0 &&
+            String(row[1]).toUpperCase().indexOf(b) < 0) continue;
+      }
+      datos.push(row);
+    }
+    return datos;
+  }
+  const datosBC = filtrarLista(p.filasBC);
+  const datosAC = filtrarLista(p.filasAC);
+  return {
+    columnas: p.columnas,
+    datosBC: datosBC,
+    datosAC: datosAC,
+    datos: datosBC.concat(datosAC)
+  };
+}
+
+function obtenerKPIsMNP(gerenciaFiltro, filtrosAdicionales, busqueda) {
+  const p = parsearMNP();
+  if (!p) return { error: 'No se encontro la hoja Reporte MNP' };
+  function num(v) { const n = Number(v); return isNaN(n) ? 0 : n; }
+  const tot = p.totalesAC;
+  const filasSinTotal = p.filas.filter(function(r) { return String(r[0]).toUpperCase() !== 'TOTAL'; });
+  return {
+    total: filasSinTotal.length,
+    kpi1: { label: 'MNP Pre N-1', value: tot ? num(tot[2]) : 0, color: '#94a3b8' },
+    kpi2: { label: 'MNP Pre N', value: tot ? num(tot[3]) : 0, color: '#3b82f6' },
+    kpi3: { label: 'MNP Post N-1', value: tot ? num(tot[6]) : 0, color: '#94a3b8' },
+    kpi4: { label: 'MNP Post N', value: tot ? num(tot[7]) : 0, color: '#8b5cf6' },
+    kpi5: { label: 'Total N-1', value: tot ? num(tot[10]) : 0, color: '#f59e0b' },
+    kpi6: { label: 'Total N', value: tot ? num(tot[11]) : 0, color: '#22c55e' },
+    topGerencias: topAC_MNP(p),
+    alertas: []
+  };
+}
+
+function topAC_MNP(p) {
+  const agg = {};
+  for (const row of p.filas) {
+    if (String(row[0]).toUpperCase() === 'TOTAL') continue;
+    const ac = String(row[1] || '').trim();
+    if (ac === '') continue;
+    const n = Number(row[11]);
+    if (isNaN(n)) continue;
+    agg[ac] = (agg[ac] || 0) + n;
+  }
+  const arr = Object.keys(agg).map(function(k) { return { g: k, v: agg[k] }; })
+    .sort(function(a, b) { return b.v - a.v; }).slice(0, 5);
+  return {
+    labels: arr.map(function(x) { return x.g; }),
+    data: arr.map(function(x) { return x.v; }),
+    titulo: '🏆 TOP AC por MNP Total (N)',
+    esPct: false,
+    unidad: 'MNP'
+  };
+}
+
+function calcularTopGerencias(data, headerRow, headers, filtros, colEstadoNombre) {
+  const colGer = findCol(headers, 'GERENCIA');
+  const colDir = findCol(headers, colEstadoNombre || 'ESTADO DIRECTRIZ');
+  if (colGer < 0 || colDir < 0) return { labels: [], data: [] };
+  const agg = {};
+  for (let i = headerRow + 1; i < data.length; i++) {
+    const row = data[i];
+    if (row.every(c => c === '' || c === null || c === undefined)) continue;
+    if (!pasaFiltros(row, filtros)) continue;
+    const g = row[colGer] ? String(row[colGer]).trim() : '';
+    if (g === '') continue;
+    if (!agg[g]) agg[g] = { ok: 0, total: 0 };
+    agg[g].total++;
+    if (String(row[colDir]).trim().toUpperCase() === 'OK') agg[g].ok++;
+  }
+  const arr = Object.keys(agg).map(function(g) {
+    return { g: g, pct: agg[g].total > 0 ? agg[g].ok / agg[g].total : 0 };
+  }).sort(function(a, b) { return b.pct - a.pct; }).slice(0, 5);
+  return {
+    labels: arr.map(function(x) { return x.g; }),
+    data: arr.map(function(x) { return Math.round(x.pct * 100); })
+  };
+}
+
+function obtenerKPIs(nombreHoja, gerenciaFiltro, filtrosAdicionales, busqueda) {
+  if (nombreHoja === 'Reporte MNP') {
+    return obtenerKPIsMNP(gerenciaFiltro, filtrosAdicionales, busqueda);
+  }
+  const ss = SpreadsheetApp.openById(SPREADSHEET_ID);
+  regenerarSiVacia(ss);
+  const data = leerDataHoja(ss, nombreHoja);
+  if (!data) return { error: 'Hoja no encontrada: ' + nombreHoja };
+  if (data.length < 2) return { error: 'Hoja vacia (sin base para regenerarla)' };
+  const headerRow = detectarHeaderRow(data);
+  if (headerRow < 0) return { error: 'No se encontro GERENCIA' };
+
+  const headers = combinarHeaders(data, headerRow);
+  const colGerencia = findCol(headers, 'GERENCIA');
+  const colCodigo = findCol(headers, 'CODIGO');
+  const filtros = construirMapaFiltros(headers, filtrosAdicionales);
+  const filas = [];
+  for (let i = headerRow + 1; i < data.length; i++) {
+    const row = data[i];
+    if (row.every(cell => cell === '' || cell === null || cell === undefined)) continue;
+    if (gerenciaFiltro && gerenciaFiltro !== 'TODAS' && colGerencia >= 0) {
+      const valGerencia = row[colGerencia] ? String(row[colGerencia]).trim() : '';
+      if (valGerencia !== gerenciaFiltro) continue;
+    }
+    if (!pasaFiltros(row, filtros)) continue;
+    if (!pasaBusqueda(row, colCodigo, busqueda)) continue;
+    filas.push(row);
+  }
+  const total = filas.length;
+  let resultado = {};
+
+  if (nombreHoja === 'Reporte Visitas PDV') {
+    const colFinal = findCol(headers, 'ESTADO FINAL');
+    const colMetaDir = findCol(headers, 'META DIRECTRIZ');
+    const colAvanceDir = findCol(headers, 'AVANCE DIRECTRIZ');
+    const colsContra = {
+      tipo: findCol(headers, 'TIPO DE PDV'),
+      codigo: findCol(headers, 'CODIGO'),
+      final: colFinal,
+      bipay: findCol(headers, 'BIPAY CASH IN'),
+      estadoBipay: findCol(headers, 'ESTADO BIPAY'),
+      contraBipay: findCol(headers, 'CONTRAPRESTACION BIPAY')
+    };
+    const avanceMapKPI = obtenerAvanceBipayMap();
+    let okCount = 0, nokCount = 0, metaDirectriz = 0, avanceDirectriz = 0;
+    let sumaContraVisita = 0, sumaContraBipay = 0, sumaContraGlobal = 0;
+    for (const row of filas) {
+      if (colFinal >= 0) {
+        const val = String(row[colFinal]).trim().toUpperCase();
+        if (val === 'OK') okCount++;
+        else if (val === 'NOK') nokCount++;
+      }
+      if (colMetaDir >= 0) {
+        const n = Number(row[colMetaDir]);
+        if (!isNaN(n)) metaDirectriz += n;
+      }
+      if (colAvanceDir >= 0) {
+        const n = Number(row[colAvanceDir]);
+        if (!isNaN(n)) avanceDirectriz += n;
+      }
+      const c = calcularContraVisitas(row, colsContra, avanceMapKPI);
+      sumaContraVisita += c.contraVisita;
+      sumaContraBipay += c.contraBipay;
+      sumaContraGlobal += c.contraGlobal;
+    }
+    const pctOK = total > 0 ? okCount / total : 0;
+    const pctNOK = total > 0 ? nokCount / total : 0;
+    const pctAvance = pctOK;
+    resultado = {
+      total: total,
+      kpi1: { label: 'Total PDVs', value: total },
+      kpi2: { label: 'Meta Directriz', value: metaDirectriz, color: '#3b82f6' },
+      kpi3: { label: 'Avance Directriz', value: avanceDirectriz, color: '#22c55e' },
+      kpi4: { label: 'Falta Directriz', value: metaDirectriz - avanceDirectriz, color: '#ef4444' },
+      kpi5: { label: 'Estado Final OK', value: okCount, color: '#22c55e', pct: pctOK },
+      kpi6: { label: 'Estado Final NOK', value: nokCount, color: '#ef4444', pct: pctNOK },
+      kpi7: { label: '% Avance', value: Math.round(pctAvance * 100), color: '#facc15', esPorcentaje: true },
+      kpi8: { label: 'Contraprestación Visitas', value: sumaContraVisita, color: '#8b5cf6', esMoneda: true },
+      kpi9: { label: 'Contraprestación Bipay', value: sumaContraBipay, color: '#06b6d4', esMoneda: true },
+      kpi10: { label: 'Contraprestación TOTAL', value: sumaContraGlobal, color: '#f59e0b', esMoneda: true },
+      topGerencias: calcularTopGerencias(data, headerRow, headers, filtros, 'ESTADO DIRECTRIZ'),
+      alertas: verificarAlertas(nombreHoja, { okCount: okCount, nokCount: nokCount, total: total, pctOK: pctOK, pctNOK: pctNOK })
+    };
+  }
+
+  if (nombreHoja === 'Reporte PDV>=5') {
+    const colPolitica = findCol(headers, 'POLITICA OK/NOK');
+    const colPlan5G = findCol(headers, 'PLAN 5G');
+    const colAct = findCol(headers, 'ACT MES N');
+    const colAuto = findCol(headers, 'AUTOACTIVA');
+    const colActN1 = findCol(headers, 'ACT MES N-1');
+    const colActTotal = findCol(headers, 'ACT TOTAL'); // v25 opcional
+    const colMnpPostAuto = findCol(headers, 'MNP/POST AUTOACTIVA');
+
+    let cumpleOK = 0, cumpleNOK = 0, conPlan5G = 0;
+    let act2 = 0, act3 = 0, act4 = 0;
+    let act1a4 = 0, actMayorIgual1 = 0, actMayorIgual5 = 0;
+    let sumActN1 = 0, sumActN = 0, sumAuto = 0, pdvsConAuto = 0;
+
+    for (const row of filas) {
+      if (colPolitica >= 0) {
+        const val = String(row[colPolitica]).trim().toUpperCase();
+        if (val === 'OK') cumpleOK++;
+        else if (val === 'NOK') cumpleNOK++;
+      }
+      if (colPlan5G >= 0) {
+        const n = Number(row[colPlan5G]);
+        if (!isNaN(n) && n >= 1) conPlan5G++;
+      }
+      const a = colAct >= 0 ? (Number(row[colAct]) || 0) : 0;
+      const au = colAuto >= 0 ? (Number(row[colAuto]) || 0) : 0;
+      // act_total para tarjeta PDV>=5: regular + neto auto (aprox) o ACT TOTAL si existe
+      let actTotal = colActTotal >= 0 ? (Number(row[colActTotal]) || 0) : (a + au);
+
+      if (actTotal === 2) act2++;
+      if (actTotal === 3) act3++;
+      if (actTotal === 4) act4++;
+      if (actTotal >= 1 && actTotal <= 4) act1a4++;
+      if (actTotal >= 1) actMayorIgual1++;
+      if (actTotal >= 5) actMayorIgual5++;
+      sumActN += actTotal;
+      if (au > 0) { pdvsConAuto++; sumAuto += au; }
+
+      if (colActN1 >= 0) {
+        const a1 = Number(row[colActN1]);
+        if (!isNaN(a1)) sumActN1 += a1;
+      }
+    }
+
+    const pctCumple = total > 0 ? cumpleOK / total : 0;
+    const pctNOK = total > 0 ? cumpleNOK / total : 0;
+    const metaPDV5 = total;
+
+    resultado = {
+      total: total,
+      kpi1: { label: 'Total PDVs', value: total },
+      kpi2: { label: 'Meta PDV>=5', value: metaPDV5, color: '#3b82f6' },
+      // Tarjeta PDV ≥ 5: por act_total >= 5 (independiente de POLITICA)
+      kpi3: { label: 'PDV >= 5', value: actMayorIgual5, color: '#22c55e', pct: total > 0 ? actMayorIgual5 / total : 0 },
+      kpi4: { label: 'Cumple Política OK', value: cumpleOK, color: '#22c55e', pct: pctCumple },
+      kpi5: { label: 'Cumple Política NOK', value: cumpleNOK, color: '#ef4444', pct: pctNOK },
+      kpi6: { label: '% Avance', value: Math.round(pctCumple * 100), color: '#facc15', esPorcentaje: true },
+      kpi7: { label: 'PDV=2 Activaciones', value: act2, color: '#f59e0b', pct: total > 0 ? act2 / total : 0 },
+      kpi8: { label: 'PDV=3 Activaciones', value: act3, color: '#8b5cf6', pct: total > 0 ? act3 / total : 0 },
+      kpi9: { label: 'PDV=4 Activaciones', value: act4, color: '#facc15', pct: total > 0 ? act4 / total : 0 },
+      kpi10: { label: 'PDV con Plan 5G', value: conPlan5G, color: '#06b6d4' },
+      kpi11: { label: 'Falta PDV>=5', value: Math.max(0, metaPDV5 - actMayorIgual5), color: '#ef4444' },
+      kpi12: { label: 'Act. Mes N-1', value: sumActN1, color: '#94a3b8' },
+      kpi13: { label: 'Act. Mes N', value: sumActN, color: '#22c55e' },
+      kpi14: { label: 'PDV >= 1', value: actMayorIgual1, color: '#38bdf8' },
+      kpi15: { label: 'Activan 1 a 4', value: act1a4, color: '#f59e0b' },
+      kpi16: { label: 'AUTOACTIVA', value: sumAuto, color: '#06b6d4', sub: pdvsConAuto + ' PDVs con autoactiva' },
+      topGerencias: calcularTopGerencias(data, headerRow, headers, filtros, 'POLITICA OK/NOK'),
+      alertas: verificarAlertas(nombreHoja, { cumpleOK: cumpleOK, total: total, pctCumple: pctCumple }),
+      // extras para front nuevo
+      pdvGe5: actMayorIgual5,
+      activan1a4: act1a4,
+      pdvGe1: actMayorIgual1,
+      autoSuma: sumAuto,
+      autoPdvs: pdvsConAuto
+    };
+  }
+
+  if (nombreHoja === 'Reporte PDV Nuevos') {
+    const colPrepago = findCol(headers, 'PREPAGO');
+    const colPostpago = findCol(headers, 'POSTPAGO');
+    const colDias = findCol(headers, 'Dias Creados');
+    let totalPrepago = 0, totalPostpago = 0, totalDias = 0;
+    for (const row of filas) {
+      if (colPrepago >= 0 && !isNaN(Number(row[colPrepago]))) totalPrepago += Number(row[colPrepago]);
+      if (colPostpago >= 0 && !isNaN(Number(row[colPostpago]))) totalPostpago += Number(row[colPostpago]);
+      if (colDias >= 0 && !isNaN(Number(row[colDias]))) totalDias += Number(row[colDias]);
+    }
+    const promedioDias = total > 0 ? Math.round(totalDias / total) : 0;
+    resultado = {
+      total: total,
+      kpi1: { label: 'Total Nuevos', value: total },
+      kpi2: { label: 'Prepago', value: totalPrepago, color: '#f59e0b' },
+      kpi3: { label: 'Postpago', value: totalPostpago, color: '#8b5cf6' },
+      kpi4: { label: 'Prom. Dias', value: promedioDias, color: '#06b6d4' },
+      alertas: verificarAlertas(nombreHoja, { totalPrepago: totalPrepago, totalPostpago: totalPostpago })
+    };
+  }
+  return resultado;
+}
+
+function verificarAlertas(nombreHoja, datos) {
+  const alertas = [];
+  const umbrales = UMBRALES[nombreHoja];
+  if (!umbrales) return alertas;
+  if (nombreHoja === 'Reporte Visitas PDV') {
+    if (datos.pctOK < umbrales.okMinimo) alertas.push({ tipo: 'danger', titulo: '⚠️ Alerta: Estado OK bajo', mensaje: 'El porcentaje de OK (' + Math.round(datos.pctOK * 100) + '%) está por debajo del umbral mínimo (' + Math.round(umbrales.okMinimo * 100) + '%). Total: ' + datos.total + ' PDVs.' });
+    if (datos.pctNOK > umbrales.nokMaximo) alertas.push({ tipo: 'warning', titulo: '⚠️ Alerta: Estado NOK alto', mensaje: 'El porcentaje de NOK (' + Math.round(datos.pctNOK * 100) + '%) supera el umbral máximo (' + Math.round(umbrales.nokMaximo * 100) + '%).' });
+  }
+  if (nombreHoja === 'Reporte PDV>=5') {
+    if (datos.pctCumple < umbrales.cumpleMinimo) alertas.push({ tipo: 'danger', titulo: '⚠️ Alerta: Cumplimiento Política bajo', mensaje: 'Solo ' + Math.round(datos.pctCumple * 100) + '% cumple política OK (mínimo: ' + Math.round(umbrales.cumpleMinimo * 100) + '%). Total: ' + datos.total + ' PDVs.' });
+  }
+  if (nombreHoja === 'Reporte PDV Nuevos') {
+    if (datos.totalPrepago < umbrales.prepagoMinimo) alertas.push({ tipo: 'warning', titulo: '⚠️ Alerta: Prepago bajo', mensaje: 'Prepago (' + datos.totalPrepago + ') por debajo del mínimo (' + umbrales.prepagoMinimo + ').' });
+    if (datos.totalPostpago < umbrales.postpagoMinimo) alertas.push({ tipo: 'warning', titulo: '⚠️ Alerta: Postpago bajo', mensaje: 'Postpago (' + datos.totalPostpago + ') por debajo del mínimo (' + umbrales.postpagoMinimo + ').' });
+  }
+  if (alertas.length > 0) enviarAlertaEmail(nombreHoja, alertas, datos);
+  return alertas;
+}
+
+function enviarAlertaEmail(nombreHoja, alertas, datos) {
+  try {
+    if (EMAIL_ALERTAS === 'TU_EMAIL@ejemplo.com') return;
+    const asunto = '🚨 Dashboard PDV LAMBR - Alertas: ' + nombreHoja;
+    let cuerpo = '<h2>Alertas del Dashboard Canal PDV - LAMBR</h2>';
+    cuerpo += '<p><strong>Hoja:</strong> ' + nombreHoja + '</p>';
+    cuerpo += '<p><strong>Fecha:</strong> ' + new Date().toLocaleString('es-PE') + '</p><hr>';
+    alertas.forEach(function(a) {
+      cuerpo += '<div style="background:#fee2e2;border:1px solid #ef4444;border-radius:8px;padding:12px;margin:8px 0;">';
+      cuerpo += '<strong style="color:#dc2626;">' + a.titulo + '</strong><br>' + a.mensaje;
+      cuerpo += '</div>';
+    });
+    MailApp.sendEmail({ to: EMAIL_ALERTAS, subject: asunto, htmlBody: cuerpo, name: 'Dashboard PDV LAMBR' });
+  } catch (err) { console.error('Error enviando email:', err); }
+}
+
+/* ============================================================
+   PROCESAR BASE → HOJAS REPORTE (v25)
+   ============================================================ */
+const HOJAS_BASE = {
+  canales: 'CANALES',
+  visitas: 'VISITAS',
+  checkin: 'CHECK_IN',
+  preN: 'PRE_N',
+  postN: 'POST_N',
+  preN1: 'PRE_N1',
+  postN1: 'POST_N1',
+  bipay: 'BIPAY',
+  autoactiva: 'AUTOACTIVA',
+  excepciones: 'EXCEPCIONES PDV'
+};
+
+const VERSION_REGLAS = 26; // v26: sin doble conteo (actTotal = regular + neto) + política prepago6 / 5+MNP-Post + col MNP/POST AUTOACTIVA
+const REGEN_TRIGGER_MIN = 10;
+
+function hashCorto(s) {
+  s = String(s || '');
+  let h = 0;
+  for (let i = 0; i < s.length; i++) { h = (h * 31 + s.charCodeAt(i)) >>> 0; }
+  return h.toString(36);
+}
+
+const CANALES_EXCLUIR = ['TIPO 7'];
+
+const TIPO_MAP_CANALES = [
+  { match: 'ZONA 5',    tipo: 'PDV ZONA 5%' },
+  { match: 'PLATINIUM', tipo: 'PDV PLATINIUM' },
+  { match: 'PRIME',     tipo: 'Tipo 9' },
+  { match: 'TIPO 9',    tipo: 'Tipo 9' },
+  { match: 'ORO',       tipo: 'PDV ORO' },
+  { match: 'PLATA',     tipo: 'PDV PLATA' },
+  { match: 'BRONCE',    tipo: 'PDV BRONCE' },
+  { match: 'TIPO 5',    tipo: 'Tipo 5' },
+  { match: 'NO ACTIVE', tipo: 'PDV BRONCE' }
+];
+
+const ZONA5_META_URBANO = 12;
+const ZONA5_META_RURAL = 8;
+
+function onOpen() {
+  SpreadsheetApp.getUi()
+    .createMenu('⚙️ Dashboard')
+    .addItem('Procesar base → Reportes', 'procesarBase')
+    .addToUi();
+}
+
+function normTxt(s) {
+  return String(s === null || s === undefined ? '' : s)
+    .toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '')
+    .replace(/\s+/g, ' ').trim();
+}
+
+function buscarColHeader(headerRow, fragmento) {
+  const frag = normTxt(fragmento);
+  for (let c = 0; c < headerRow.length; c++) {
+    if (normTxt(headerRow[c]).indexOf(frag) >= 0) return c;
+  }
+  return -1;
+}
+
+function leerHojaBase(ss, nombre) {
+  const sheet = ss.getSheetByName(nombre);
+  if (!sheet) return null;
+  const data = sheet.getDataRange().getValues();
+  return data.length >= 2 ? data : null;
+}
+
+function encontrarFilaHeader(data, fragmentos) {
+  const max = Math.min(data.length, 15);
+  for (let i = 0; i < max; i++) {
+    let ok = true;
+    for (const f of fragmentos) {
+      if (buscarColHeader(data[i], f) < 0) { ok = false; break; }
+    }
+    if (ok) return i;
+  }
+  return -1;
+}
+
+function leerHojaBaseHdr(ss, nombre, fragmentos) {
+  const sheet = ss.getSheetByName(nombre);
+  if (!sheet) return null;
+  const data = sheet.getDataRange().getValues();
+  if (data.length < 2) return null;
+  const h = encontrarFilaHeader(data, fragmentos);
+  if (h < 0) return null;
+  return data.slice(h);
+}
+
+function mapaTipoDesdeCanales(subtipo) {
+  const t = normTxt(subtipo).toUpperCase();
+  for (const m of TIPO_MAP_CANALES) {
+    if (t.indexOf(m.match) >= 0) return m.tipo;
+  }
+  return null;
+}
+
+function leerExcepcionesPDV(ss) {
+  const mapa = {};
+  const data = leerHojaBaseHdr(ss, HOJAS_BASE.excepciones, ['CODIGO']);
+  if (!data) return mapa;
+  const h = data[0];
+  const cCod = buscarColHeader(h, 'CODIGO');
+  const cMetaDir = buscarColHeader(h, 'META DIRECTRIZ');
+  const cMetaAct = buscarColHeader(h, 'META ACTIVACION');
+  const cCat = buscarColHeader(h, 'CATEGORIA');
+  const cZona = buscarColHeader(h, 'TIPO ZONA');
+  if (cCod < 0) return mapa;
+  function numCelda(row, c) {
+    if (c < 0) return null;
+    const v = String(row[c] === null || row[c] === undefined ? '' : row[c]).trim();
+    if (v === '') return null;
+    const n = Number(v);
+    return isNaN(n) ? null : n;
+  }
+  for (let i = 1; i < data.length; i++) {
+    const row = data[i];
+    const cod = String(row[cCod] || '').trim();
+    if (cod === '') continue;
+    let cat = cCat >= 0 ? String(row[cCat] || '').trim() : '';
+    if (cat !== '') {
+      const canon = mapaTipoDesdeCanales(cat);
+      if (canon) cat = canon;
+      else if (!obtenerContraprestacion(cat)) cat = '';
+    }
+    let zona = cZona >= 0 ? normTxt(row[cZona]).toUpperCase() : '';
+    if (zona === 'R' || zona.indexOf('RURAL') >= 0) zona = 'RURAL';
+    else if (zona === 'U' || zona.indexOf('URBANO') >= 0) zona = 'URBANO';
+    else zona = '';
+    const exc = {
+      metaDir: numCelda(row, cMetaDir),
+      metaAct: numCelda(row, cMetaAct),
+      categoria: cat,
+      tipoZona: zona
+    };
+    if (exc.metaDir === null && exc.metaAct === null && exc.categoria === '' && exc.tipoZona === '') continue;
+    mapa[cod] = exc;
+  }
+  return mapa;
+}
+
+function textoAjustePDV(pdv) {
+  const partes = [];
+  if (pdv.metaDirCustom !== null && pdv.metaDirCustom !== undefined) partes.push('MetaDir: ' + pdv.metaDirCustom);
+  if (pdv.metaActCustom !== null && pdv.metaActCustom !== undefined) partes.push('MetaAct: ' + pdv.metaActCustom);
+  if (pdv.categoriaCustom) partes.push('Cat: ' + pdv.categoriaCustom);
+  if (pdv.zonaCustom) partes.push('Zona: ' + pdv.zonaCustom);
+  return partes.join(' | ');
+}
+
+/* ============================================================
+   v25: política
+   Camino A: act_total >= 5 Y mnp_o_post >= 1
+   Camino B: prepago_total >= 6
+   Zona 5: act_total >= metaZona Y mnp_o_post >= 1
+   ============================================================ */
+function cumplePoliticaCombinada(comb, tipo, tipoZona, metaCustom) {
+  const t = String(tipo || '').toUpperCase();
+  const actTotal = comb.actTotal || 0;
+  const mnpOPost = comb.mnpOPost || 0;
+  const prepagoTotal = comb.prepagoTotal || 0;
+
+  if (metaCustom !== null && metaCustom !== undefined) {
+    return actTotal >= metaCustom && mnpOPost >= 1;
+  }
+
+  if (t.indexOf('ZONA 5') >= 0) {
+    const metaZona = (String(tipoZona || '').toUpperCase() === 'RURAL') ? ZONA5_META_RURAL : ZONA5_META_URBANO;
+    return actTotal >= metaZona && mnpOPost >= 1;
+  }
+
+  return (actTotal >= 5 && mnpOPost >= 1) || (prepagoTotal >= 6);
+}
+
+function procesarBase() {
+  const ss = SpreadsheetApp.openById(SPREADSHEET_ID);
+  let ui = null;
+  try { ui = SpreadsheetApp.getUi(); } catch (e) { ui = null; }
+
+  // ---------- 1. Universo PDV desde CANALES ----------
+  const canales = leerHojaBaseHdr(ss, HOJAS_BASE.canales, ['Centro de Codigo', 'Sub tipo de canal']);
+  if (!canales) throw new Error('No se encontro la hoja base ' + HOJAS_BASE.canales + ' o su fila de encabezado (¿formato nuevo?)');
+  const hc = canales[0];
+  const cBC = buscarColHeader(hc, 'Centro de Codigo');
+  const cSub = buscarColHeader(hc, 'Sub tipo de canal');
+  const cCod = buscarColHeader(hc, 'Codigo de canal');
+  const cGer = buscarColHeader(hc, 'Gerencia');
+  let cDist = buscarColHeader(hc, 'Precinto');
+  if (cDist < 0) cDist = buscarColHeader(hc, 'Distrito');
+  const cNom = buscarColHeader(hc, 'Nombre de canal');
+  const cFono = buscarColHeader(hc, 'Numero telefonico');
+  let cLat = buscarColHeader(hc, 'latitud');
+  let cLng = buscarColHeader(hc, 'longitud');
+  if (cLat < 0) cLat = 48;
+  if (cLng < 0) cLng = 49;
+  function numCoord(v) {
+    if (v === null || v === undefined || v === '') return NaN;
+    let s = String(v).trim();
+    if (s.indexOf(',') >= 0 && s.indexOf('.') < 0) s = s.replace(',', '.');
+    return Number(s);
+  }
+
+  const pdvs = [];
+  const pdvPorCodigo = {};
+  for (let i = 1; i < canales.length; i++) {
+    const row = canales[i];
+    const subtipo = cSub >= 0 ? String(row[cSub] || '') : '';
+    const up = subtipo.toUpperCase();
+    let excluir = false;
+    for (const ex of CANALES_EXCLUIR) { if (up.indexOf(ex) >= 0) { excluir = true; break; } }
+    if (excluir) continue;
+    const tipo = mapaTipoDesdeCanales(subtipo);
+    if (!tipo) continue;
+    const codigo = cCod >= 0 ? String(row[cCod] || '').trim() : '';
+    if (codigo === '') continue;
+    const gerRaw = cGer >= 0 ? String(row[cGer] || '').trim() : '';
+    const acTok = tokenAC(gerRaw);
+    const ac = acTok || gerRaw.split(/\s+[-–—]\s+/)[0].trim();
+    let lat = numCoord(row[cLat]);
+    let lng = numCoord(row[cLng]);
+    if (!isNaN(lat) && !isNaN(lng) && Math.abs(lat) > 90) { const tmp = lat; lat = lng; lng = tmp; }
+    if (lat === 0 && lng === 0) { lat = NaN; lng = NaN; }
+    const pdv = {
+      bc: cBC >= 0 ? String(row[cBC] || '').trim() : '',
+      ac: ac,
+      codigo: codigo,
+      tipo: tipo,
+      distrito: cDist >= 0 ? String(row[cDist] || '').trim() : '',
+      nombre: cNom >= 0 ? String(row[cNom] || '').trim() : '',
+      telefono: cFono >= 0 ? String(row[cFono] || '').trim() : '',
+      lat: lat,
+      lng: lng
+    };
+    pdvs.push(pdv);
+    pdvPorCodigo[codigo] = pdv;
+  }
+
+  // ---------- 1b. Excepciones por PDV ----------
+  const excepcionesPDV = leerExcepcionesPDV(ss);
+  for (const pdv of pdvs) {
+    const exc = excepcionesPDV[pdv.codigo];
+    if (!exc) continue;
+    if (exc.categoria !== '') { pdv.tipo = exc.categoria; pdv.categoriaCustom = exc.categoria; }
+    if (exc.metaDir !== null) pdv.metaDirCustom = exc.metaDir;
+    if (exc.metaAct !== null) pdv.metaActCustom = exc.metaAct;
+    if (exc.tipoZona !== '') pdv.zonaCustom = exc.tipoZona;
+  }
+  if (Object.keys(excepcionesPDV).length > 0) {
+    console.log('Excepciones PDV aplicadas: ' + Object.keys(excepcionesPDV).length + ' PDV(s) personalizados.');
+  }
+
+  // ---------- 2. Visitas ----------
+  const visitas = leerHojaBaseHdr(ss, HOJAS_BASE.visitas, ['Fecha de visita', 'Tipo de canal']);
+  const avanceVisita = {};
+  if (visitas) {
+    const hv = visitas[0];
+    const cVisitó = buscarColHeader(hv, 'Visitó');
+    const cCanalV = buscarColHeader(hv, 'Canal');
+    const cTipoV = buscarColHeader(hv, 'Tipo de canal');
+    const cEstChk = buscarColHeader(hv, 'Estado checklist');
+    const cRevision = buscarColHeader(hv, 'Revision');
+    const cFechaV = buscarColHeader(hv, 'Fecha de visita');
+    let fechaMaxVisita = null;
+    for (let i = 1; i < visitas.length; i++) {
+      const row = visitas[i];
+      if (cFechaV >= 0 && row[cFechaV]) {
+        const rawF = row[cFechaV];
+        const dF = (rawF instanceof Date) ? rawF : new Date(rawF);
+        if (!isNaN(dF.getTime()) && (!fechaMaxVisita || dF > fechaMaxVisita)) fechaMaxVisita = dF;
+      }
+      if (cTipoV >= 0 && String(row[cTipoV]).trim().toUpperCase() !== 'PDV') continue;
+      let valida;
+      if (cEstChk >= 0 || cRevision >= 0) {
+        const est = cEstChk >= 0 ? normTxt(row[cEstChk]) : '';
+        const rev = cRevision >= 0 ? normTxt(row[cRevision]) : '';
+        valida = (cEstChk < 0 || est.indexOf('calificada') >= 0) &&
+                 (cRevision < 0 || rev.indexOf('sucursal aprobad') >= 0);
+      } else {
+        valida = cVisitó < 0 || String(row[cVisitó]).trim().charAt(0).toUpperCase() === 'S';
+      }
+      if (!valida) continue;
+      const cod = cCanalV >= 0 ? String(row[cCanalV] || '').trim() : '';
+      if (cod !== '') avanceVisita[cod] = (avanceVisita[cod] || 0) + 1;
+    }
+    if (fechaMaxVisita) {
+      try {
+        PropertiesService.getScriptProperties().setProperty('fechaBase',
+          Utilities.formatDate(fechaMaxVisita, 'America/Lima', "d 'de' MMM yyyy, HH:mm"));
+      } catch (e) {}
+    }
+  }
+
+  // ---------- 3. Check In ----------
+  const checkin = leerHojaBaseHdr(ss, HOJAS_BASE.checkin, ['Codigo de Canal', 'Tipo de Canal']);
+  const checkinCount = {};
+  if (checkin) {
+    const cCodCh = buscarColHeader(checkin[0], 'Codigo de Canal');
+    if (cCodCh >= 0) {
+      for (let i = 1; i < checkin.length; i++) {
+        const cod = String(checkin[i][cCodCh] || '').trim();
+        if (cod !== '') checkinCount[cod] = (checkinCount[cod] || 0) + 1;
+      }
+    }
+  }
+
+  // ---------- 4. Activaciones PRE/POST (regulares) + MNP ----------
+  function esPlan5G(texto) { return String(texto || '').toUpperCase().indexOf('5G') >= 0; }
+
+  function contarActivaciones(preData, postData) {
+    const act = {};
+    const mnp = { preBC: {}, postBC: {}, preAC: {}, postAC: {} };
+    const aseg = function(cod) {
+      // postMnp: postpago que además es MNP
+      if (!act[cod]) act[cod] = { total: 0, lnPre: 0, mnpPre: 0, post: 0, postMnp: 0, plan5g: 0 };
+      return act[cod];
+    };
+    if (preData) {
+      const h = preData[0];
+      const cBc = buscarColHeader(h, 'Business centre code');
+      const cCanal = buscarColHeader(h, 'Channel Code');
+      const cOwner = buscarColHeader(h, 'Owner Code');
+      const cProd = buscarColHeader(h, 'Product Code');
+      let cMnp = buscarColHeader(h, 'Day use in MNP');
+      const esColMNP = function(idx) {
+        if (idx < 0) return false;
+        let hits = 0, total = 0;
+        for (let i = 1; i < Math.min(preData.length, 80); i++) {
+          const v = String(preData[i][idx] || '').trim().toUpperCase();
+          if (v === '') continue;
+          total++;
+          if (v === 'NEW' || v === 'MNP') hits++;
+        }
+        return total > 0 && hits === total;
+      };
+      if (!esColMNP(cMnp)) {
+        cMnp = -1;
+        for (let c = 15; c < h.length; c++) { if (esColMNP(c)) { cMnp = c; break; } }
+      }
+      for (let i = 1; i < preData.length; i++) {
+        const row = preData[i];
+        const cod = cCanal >= 0 ? String(row[cCanal] || '').trim() : '';
+        const esMNP = cMnp >= 0 && String(row[cMnp] || '').trim().toUpperCase() === 'MNP';
+        if (esMNP) {
+          const bc = cBc >= 0 ? String(row[cBc] || '').trim() : '';
+          if (bc !== '') mnp.preBC[bc] = (mnp.preBC[bc] || 0) + 1;
+          let ac = cOwner >= 0 ? String(row[cOwner] || '').trim() : '';
+          if (ac.indexOf('AC_') !== 0 && pdvPorCodigo[cod]) ac = pdvPorCodigo[cod].ac;
+          if (ac.indexOf('AC_') === 0) {
+            const bcAC = bc !== '' ? bc : (pdvPorCodigo[cod] ? pdvPorCodigo[cod].bc : '');
+            const key = bcAC + '|' + ac;
+            mnp.preAC[key] = (mnp.preAC[key] || 0) + 1;
+          }
+        }
+        if (pdvPorCodigo[cod]) {
+          const a = aseg(cod);
+          a.total++;
+          if (esMNP) a.mnpPre++; else a.lnPre++;
+          if (cProd >= 0 && esPlan5G(row[cProd])) a.plan5g++;
+        }
+      }
+    }
+    if (postData) {
+      const h = postData[0];
+      const cBc = buscarColHeader(h, 'Código de Centro');
+      const cCanal = buscarColHeader(h, 'Código de canal');
+      const cPlan = buscarColHeader(h, 'Plan postpago');
+      const cTipoL = buscarColHeader(h, 'Tipo de línea');
+      for (let i = 1; i < postData.length; i++) {
+        const row = postData[i];
+        const cod = cCanal >= 0 ? String(row[cCanal] || '').trim() : '';
+        const esMNP = cTipoL >= 0 && String(row[cTipoL] || '').trim().toUpperCase() === 'MNP';
+        if (esMNP) {
+          const bc = cBc >= 0 ? String(row[cBc] || '').trim() : '';
+          if (bc !== '') mnp.postBC[bc] = (mnp.postBC[bc] || 0) + 1;
+          if (pdvPorCodigo[cod]) {
+            const pdv = pdvPorCodigo[cod];
+            const key = pdv.bc + '|' + pdv.ac;
+            mnp.postAC[key] = (mnp.postAC[key] || 0) + 1;
+          }
+        }
+        if (pdvPorCodigo[cod]) {
+          const a = aseg(cod);
+          a.total++;
+          a.post++;
+          if (esMNP) a.postMnp++; // postpago MNP: cuenta como post y como MNP
+          if (cPlan >= 0 && esPlan5G(row[cPlan])) a.plan5g++;
+        }
+      }
+    }
+    return { act: act, mnp: mnp };
+  }
+
+  const resN = contarActivaciones(
+    leerHojaBaseHdr(ss, HOJAS_BASE.preN, ['Business centre code', 'Channel Code']),
+    leerHojaBaseHdr(ss, HOJAS_BASE.postN, ['Código de Centro', 'Plan postpago']));
+  const resN1 = contarActivaciones(
+    leerHojaBaseHdr(ss, HOJAS_BASE.preN1, ['Business centre code', 'Channel Code']),
+    leerHojaBaseHdr(ss, HOJAS_BASE.postN1, ['Código de Centro', 'Plan postpago']));
+  const actN = resN.act, actN1 = resN1.act;
+  const mnpN = resN.mnp, mnpN1 = resN1.mnp;
+
+  // ---------- 5. BIPAY + AUTOACTIVA clasificada ----------
+  const avanceBipay = obtenerAvanceBipayMap();
+  const autoMap = obtenerMapaAutoactiva();
+  const autoPorCanal = autoMap.porCanal || {};
+
+  // ---------- 7. REPORTE VISITAS PDV ----------
+  const headerVisitas = ["BC's", 'GERENCIA', 'CODIGO', 'TIPO DE PDV', 'DISTRITO',
+    'META DIRECTRIZ', 'AVANCE DIRECTRIZ', 'ESTADO DIRECTRIZ', 'CHECK IN OUT',
+    'ESTADO CHECK IN OUT', 'ACTIVACIÓN', 'ESTADO ACTIVACION', 'AJUSTE PDV', 'ESTADO FINAL',
+    'BIPAY CASH IN', 'ESTADO BIPAY', 'CONTRAPRESTACION BIPAY', 'CONTRAPRESTACION GLOBAL'];
+  const outVisitas = [headerVisitas];
+  for (const pdv of pdvs) {
+    const conf = obtenerContraprestacion(pdv.tipo);
+    const meta = (pdv.metaDirCustom !== null && pdv.metaDirCustom !== undefined)
+      ? pdv.metaDirCustom : (conf ? conf.metaVisita : 0);
+    const av = avanceVisita[pdv.codigo] || 0;
+    const estDir = (av >= meta) ? 'OK' : 'NOK';
+    const chk = checkinCount[pdv.codigo] || 0;
+    const estChk = (chk >= meta) ? 'OK' : 'NOK';
+
+    const aNV = actN[pdv.codigo] || { total: 0, lnPre: 0, mnpPre: 0, post: 0, postMnp: 0, plan5g: 0 };
+    const autoInfo = autoPorCanal[pdv.codigo] || autoInfoVacio();
+    const comb = combinarActivaciones(aNV, autoInfo);
+    const totalAuto = autoInfo.total || 0;
+
+    const estAct = cumplePoliticaCombinada(
+      comb, pdv.tipo, pdv.zonaCustom,
+      (pdv.metaActCustom !== null && pdv.metaActCustom !== undefined) ? pdv.metaActCustom : null
+    ) ? 'OK' : 'NOK';
+
+    const estFinal = (estDir === 'OK' && estChk === 'OK' && estAct === 'OK') ? 'OK' : 'NOK';
+    const bipayAv = avanceBipay[pdv.codigo] || 0;
+    const metaB = conf ? conf.metaBipay : 0;
+    const estBipay = metaB > 0 ? ((bipayAv >= metaB) ? 'OK' : 'NOK') : '';
+    const contraBipay = (estBipay === 'OK') ? conf.bonoBipay : 0;
+    const contraVisita = (estFinal === 'OK' && conf) ? conf.valorVisita : 0;
+
+    pdv._estDir = estDir;
+    pdv._act = aNV.total;
+    pdv._autoTotal = totalAuto;
+    pdv._actTotal = comb.actTotal;
+    pdv._avance = av;
+    pdv._meta = meta;
+    pdv._comb = comb;
+
+    outVisitas.push([pdv.bc, pdv.ac, pdv.codigo, pdv.tipo, pdv.distrito,
+      meta, av, estDir, chk, estChk, totalAuto, estAct, textoAjustePDV(pdv), estFinal,
+      bipayAv, estBipay, contraBipay, contraVisita + contraBipay]);
+  }
+
+  // ---------- 8. REPORTE PDV>=5 ----------
+  const headerPDV5 = ['BC', 'GERENCIA', 'CODIGO', 'CATEGORIA', 'NOMBRE Y APELLIDOS PDV',
+    'NUMERO', 'DISTRITO', 'ACT MES N-1', 'ACT MES N', 'AUTOACTIVA', 'POLITICA OK/NOK', 'DIF +/-',
+    'PLAN 5G', 'MNP/POST N', 'ACT TOTAL', 'MNP/POST AUTOACTIVA'];
+  const outPDV5 = [headerPDV5];
+  for (const pdv of pdvs) {
+    const aN = actN[pdv.codigo] || { total: 0, lnPre: 0, mnpPre: 0, post: 0, postMnp: 0, plan5g: 0 };
+    const aN1 = actN1[pdv.codigo] ? actN1[pdv.codigo].total : 0;
+    const autoInfo = autoPorCanal[pdv.codigo] || autoInfoVacio();
+    const comb = combinarActivaciones(aN, autoInfo);
+
+    // v26: neto y totales salen de combinarActivaciones (sin doble conteo)
+    const autoNeto = comb.autoNeto != null
+      ? comb.autoNeto
+      : calcularAutoactivaNeto(autoInfo.total || 0, aN.total || 0, 0);
+
+    const politica = cumplePoliticaCombinada(
+      comb, pdv.tipo, pdv.zonaCustom,
+      (pdv.metaActCustom !== null && pdv.metaActCustom !== undefined) ? pdv.metaActCustom : null
+    ) ? 'OK' : 'NOK';
+
+    const mnpPostReg = (aN.mnpPre || 0) + (aN.post || 0);
+    // MNP/POST AUTOACTIVA: solo la parte neta (extra), no el bruto
+    const mnpPostAuto = comb.autoMnpOPost || 0;
+
+    pdv._politica = politica;
+    pdv._mnpPost = mnpPostReg;
+    pdv._actTotal = comb.actTotal;
+    pdv._autoNeto = autoNeto;
+    pdv._autoMnpPost = mnpPostAuto;
+    pdv._autoTotal = comb.autoTotal || 0;
+
+    outPDV5.push([
+      pdv.bc, pdv.ac, pdv.codigo, pdv.tipo, pdv.nombre, pdv.telefono,
+      pdv.distrito, aN1, aN.total, autoNeto, politica, aN.total - aN1, aN.plan5g,
+      mnpPostReg, comb.actTotal, mnpPostAuto
+    ]);
+  }
+
+  // ---------- 9. REPORTE MNP ----------
+  function deltaPct(n1, n) {
+    const dif = n - n1;
+    if (n1 > 0) return "'" + Math.round(dif / n1 * 100) + '%';
+    if (dif > 0) return "'" + (dif * 100) + '%';
+    return "'0%";
+  }
+  function filaMNP(branch, bc, ac, preN1, preN, postN1, postN) {
+    const totN1 = preN1 + postN1, totN = preN + postN;
+    const m = [preN1, preN, preN - preN1, deltaPct(preN1, preN),
+               postN1, postN, postN - postN1, deltaPct(postN1, postN),
+               totN1, totN, totN - totN1, deltaPct(totN1, totN)];
+    return ['', branch, bc, ac].concat(m);
+  }
+  const headerMNP = ['', 'BRANCH', 'BC', 'AC', 'MNP PRE N-1', 'N', 'DIF', '% DELTA',
+    'MNP POST N-1', 'N', 'DIF', '% DELTA', 'TOTAL N-1', 'N', 'DIF', '% DELTA'];
+  const outMNP = [headerMNP];
+  const keysAC = {};
+  const sumKey = function(src) { for (const k in src) keysAC[k] = true; };
+  sumKey(mnpN.preAC); sumKey(mnpN1.preAC); sumKey(mnpN.postAC); sumKey(mnpN1.postAC);
+  let t2PreN1 = 0, t2PreN = 0, t2PostN1 = 0, t2PostN = 0;
+  for (const key of Object.keys(keysAC).sort()) {
+    const parts = key.split('|');
+    const p1 = mnpN1.preAC[key] || 0, p = mnpN.preAC[key] || 0;
+    const q1 = mnpN1.postAC[key] || 0, q = mnpN.postAC[key] || 0;
+    t2PreN1 += p1; t2PreN += p; t2PostN1 += q1; t2PostN += q;
+    outMNP.push(filaMNP('LAMBR', parts[0], parts[1], p1, p, q1, q));
+  }
+  outMNP.push(filaMNP('TOTAL', '', '', t2PreN1, t2PreN, t2PostN1, t2PostN));
+
+  // ---------- 10. Escribir hojas ----------
+  function escribirHoja(nombre, filas) {
+    if (!filas || !filas.length) return;
+    const cols = filas[0].length;
+    const normalizadas = filas.map(function(f) {
+      if (f.length === cols) return f;
+      const copia = f.slice(0, cols);
+      while (copia.length < cols) copia.push('');
+      return copia;
+    });
+    let sheet = ss.getSheetByName(nombre);
+    if (!sheet) sheet = ss.insertSheet(nombre);
+    sheet.clearContents();
+    sheet.getRange(1, 1, normalizadas.length, cols).setValues(normalizadas);
+  }
+  escribirHoja('Reporte Visitas PDV', outVisitas);
+  escribirHoja('Reporte PDV>=5', outPDV5);
+  escribirHoja('Reporte MNP', outMNP);
+
+  const headerMapa = ['CODIGO', 'NOMBRE', 'BC', 'GERENCIA', 'CATEGORIA', 'DISTRITO',
+    'LATITUD', 'LONGITUD', 'ESTADO DIRECTRIZ', 'POLITICA', 'ACTIVACION',
+    'AVANCE', 'META', 'ACT FALTAN', 'FALTA MNP', 'AUTOACTIVA TOTAL'];
+  const outMapa = [headerMapa];
+  pdvs.forEach(function(pdv) {
+    const pol = pdv._politica || '';
+    const actEfectivo = pdv._actTotal || ((pdv._act || 0) + (pdv._autoNeto || 0));
+    let actFaltan = 0;
+    if (pol !== 'OK') {
+      let metaAct = 5;
+      if (pdv.metaActCustom !== null && pdv.metaActCustom !== undefined) metaAct = pdv.metaActCustom;
+      else if (String(pdv.tipo || '').toUpperCase().indexOf('ZONA 5') >= 0) {
+        metaAct = (pdv.zonaCustom === 'RURAL') ? ZONA5_META_RURAL : ZONA5_META_URBANO;
+      }
+      actFaltan = Math.max(0, metaAct - actEfectivo);
+    }
+    const esZona5 = String(pdv.tipo || '').toUpperCase().indexOf('ZONA 5') >= 0;
+    const faltaMnp = (pol !== 'OK' && !(pdv._mnpPost > 0) && !(pdv._autoMnpPost > 0) && (esZona5 || actEfectivo < 6)) ? 1 : 0;
+    const lat = (typeof pdv.lat === 'number' && !isNaN(pdv.lat)) ? pdv.lat : '';
+    const lng = (typeof pdv.lng === 'number' && !isNaN(pdv.lng)) ? pdv.lng : '';
+    outMapa.push([pdv.codigo, pdv.nombre || '', pdv.bc, pdv.ac, pdv.tipo, pdv.distrito,
+      lat, lng, pdv._estDir || '', pol, pdv._act || 0, pdv._avance || 0, pdv._meta || 0,
+      actFaltan, faltaMnp, pdv._autoTotal || 0]);
+  });
+  escribirHoja('Reporte Mapa', outMapa);
+
+  try {
+    const cache = CacheService.getScriptCache();
+    cache.remove('avanceBipayMap');
+    cache.remove('autoactivaV1_AUTO_AUTO');
+    cache.remove('autoactivaV25_AUTO_AUTO');
+  } catch (e) {}
+
+  try {
+    const h = huellaBase(ss);
+    PropertiesService.getScriptProperties().setProperty('huellaBase', h);
+    PropertiesService.getScriptProperties().setProperty('versionReglas', String(VERSION_REGLAS));
+    CacheService.getScriptCache().put('huellaBaseActual', h, 60);
+  } catch (e) {}
+  _DATA_HOJAS = null;
+
+  const msg = 'Base procesada (v' + VERSION_REGLAS + '): ' + pdvs.length + ' PDVs. Reportes: Visitas, PDV>=5 (AUTO clasificada), MNP, Mapa.';
+  console.log(msg);
+  if (ui) { try { ui.alert('✅ ' + msg); } catch (e) {} }
+  return msg;
+}
+
+/* ============================================================
+   CARGA RÁPIDA DEL DASHBOARD
+   ============================================================ */
+function leerFechaBase(ss) {
+  try {
+    const props = PropertiesService.getScriptProperties();
+    const guardada = props.getProperty('fechaBase');
+    if (guardada) return guardada;
+    const visitas = leerHojaBaseHdr(ss, HOJAS_BASE.visitas, ['Fecha de visita']);
+    if (!visitas) return '';
+    const cFecha = buscarColHeader(visitas[0], 'Fecha de visita');
+    if (cFecha < 0) return '';
+    let max = null;
+    for (let i = 1; i < visitas.length; i++) {
+      const raw = visitas[i][cFecha];
+      if (!raw) continue;
+      const d = (raw instanceof Date) ? raw : new Date(raw);
+      if (!isNaN(d.getTime()) && (!max || d > max)) max = d;
+    }
+    if (!max) return '';
+    const txt = Utilities.formatDate(max, 'America/Lima', "d 'de' MMM yyyy, HH:mm");
+    props.setProperty('fechaBase', txt);
+    return txt;
+  } catch (e) { return ''; }
+}
+
+function obtenerInicioPanel(nombreHoja, gerenciaFiltro, filtrosAdicionales, busqueda, columnasFiltroJson) {
+  try {
+    asegurarTriggerRegeneracion();
+    const ss = SpreadsheetApp.openById(SPREADSHEET_ID);
+    regenerarSiVacia(ss);
+    const out = {
+      hojas: ss.getSheets().map(function(s) { return s.getName(); }),
+      gerencias: obtenerGerencias(nombreHoja),
+      valores: {},
+      kpis: obtenerKPIs(nombreHoja, gerenciaFiltro, filtrosAdicionales, busqueda),
+      tabla: obtenerDatosHoja(nombreHoja, gerenciaFiltro, filtrosAdicionales, busqueda),
+      resumenAC: obtenerResumenAC()
+    };
+    try { out.version = VERSION_REGLAS + '.' + hashCorto(huellaBaseCacheada(ss)); } catch (e) {}
+    try { out.fechaBase = leerFechaBase(ss); } catch (e) {}
+    let cols = [];
+    try { cols = JSON.parse(columnasFiltroJson || '[]'); } catch (e) {}
+    for (const c of cols) out.valores[c] = obtenerValoresUnicos(nombreHoja, c);
+    return out;
+  } catch (e) {
+    return { error: String(e && e.message || e) };
+  }
+}
+
+function obtenerActualizacionPanel(nombreHoja, gerenciaFiltro, filtrosAdicionales, busqueda) {
+  try {
+    const ss = SpreadsheetApp.openById(SPREADSHEET_ID);
+    regenerarSiVacia(ss);
+    const outA = {
+      kpis: obtenerKPIs(nombreHoja, gerenciaFiltro, filtrosAdicionales, busqueda),
+      tabla: obtenerDatosHoja(nombreHoja, gerenciaFiltro, filtrosAdicionales, busqueda),
+      resumenAC: obtenerResumenAC()
+    };
+    try { outA.version = VERSION_REGLAS + '.' + hashCorto(huellaBaseCacheada(ss)); } catch (e) {}
+    try { outA.fechaBase = leerFechaBase(ss); } catch (e) {}
+    return outA;
+  } catch (e) {
+    return { error: String(e && e.message || e) };
+  }
+}
+
+/* ============================================================
+   MAPA DE PDVs (simplificado: usa Reporte Mapa materializado)
+   ============================================================ */
+function leerMapaMaterializado(ss) {
+  const dataM = leerDataHoja(ss, 'Reporte Mapa');
+  if (!dataM || dataM.length < 2) return null;
+  const hrM = detectarHeaderRow(dataM);
+  if (hrM < 0) return null;
+  const hm = combinarHeaders(dataM, hrM);
+  if (findCol(hm, 'LATITUD') < 0) return null;
+  function col(n) { return findCol(hm, n); }
+  const iCod = col('CODIGO'), iNom = col('NOMBRE'), iBC = col('BC'), iAC = col('GERENCIA');
+  const iCat = col('CATEGORIA'), iDis = col('DISTRITO'), iLat = col('LATITUD'), iLng = col('LONGITUD');
+  const iDir = col('ESTADO DIRECTRIZ'), iPol = col('POLITICA'), iAct = col('ACTIVACION');
+  const iAv = col('AVANCE'), iMeta = col('META'), iFal = col('ACT FALTAN'), iMnp = col('FALTA MNP');
+  const iAuto = col('AUTOACTIVA TOTAL');
+  const compacto = [];
+  let sinCoords = 0;
+  for (let i = hrM + 1; i < dataM.length; i++) {
+    const row = dataM[i];
+    const cod = iCod >= 0 ? String(row[iCod] || '').trim() : '';
+    if (cod === '') continue;
+    const lat = Number(row[iLat]);
+    const lng = Number(row[iLng]);
+    if (!lat || !lng || isNaN(lat) || isNaN(lng)) { sinCoords++; continue; }
+    compacto.push([
+      cod,
+      iNom >= 0 ? String(row[iNom] || '').trim() : '',
+      iBC >= 0 ? String(row[iBC] || '').trim() : '',
+      iAC >= 0 ? String(row[iAC] || '').trim() : '',
+      iCat >= 0 ? String(row[iCat] || '').trim() : '',
+      lat, lng,
+      iDir >= 0 ? String(row[iDir] || '').trim().toUpperCase() : '',
+      iPol >= 0 ? String(row[iPol] || '').trim().toUpperCase() : '',
+      Number(row[iAct]) || 0,
+      iDis >= 0 ? String(row[iDis] || '').trim() : '',
+      Number(row[iAv]) || 0,
+      Number(row[iMeta]) || 0,
+      Number(row[iFal]) || 0,
+      Number(row[iMnp]) || 0,
+      iAuto >= 0 ? (Number(row[iAuto]) || 0) : 0
+    ]);
+  }
+  return { datos: compacto, total: compacto.length, sinCoords: sinCoords, origen: 'reporte' };
+}
+
+function obtenerDatosMapa() {
+  try {
+    const ss = SpreadsheetApp.openById(SPREADSHEET_ID);
+    regenerarSiVacia(ss);
+    let cacheKey = '';
+    try {
+      cacheKey = 'mapaV2_' + VERSION_REGLAS + '_' + hashCorto(huellaBaseCacheada(ss));
+      const hit = CacheService.getScriptCache().get(cacheKey);
+      if (hit) return JSON.parse(hit);
+    } catch (e) {}
+
+    const materializado = leerMapaMaterializado(ss);
+    if (materializado) {
+      try { if (cacheKey) CacheService.getScriptCache().put(cacheKey, JSON.stringify(materializado), 120); } catch (e2) {}
+      return materializado;
+    }
+    return { error: 'Reporte Mapa vacío; ejecute Procesar base' };
+  } catch (e) {
+    return { error: String(e && e.message || e) };
+  }
+}
+
+function exportarCSV(nombreHoja, gerenciaFiltro, filtrosAdicionales, busqueda) {
+  const resultado = obtenerDatosHoja(nombreHoja, gerenciaFiltro, filtrosAdicionales, busqueda);
+  if (resultado.error || !resultado.datos) return { error: resultado.error || 'Sin datos' };
+  const columnas = resultado.columnas;
+  const datos = resultado.datos;
+  let csv = '\uFEFF' + columnas.map(c => '"' + c.nombre.replace(/"/g, '""') + '"').join(',') + '\n';
+  datos.forEach(function(row) {
+    const fila = columnas.map(function(c) {
+      let val = row[c.index];
+      if (val === null || val === undefined) val = '';
+      else if (val instanceof Date) val = val.toLocaleDateString('es-PE');
+      else val = String(val);
+      return '"' + val.replace(/"/g, '""') + '"';
+    }).join(',');
+    csv += fila + '\n';
+  });
+  return { csv: csv, filename: nombreHoja.replace(/[^a-zA-Z0-9]/g, '_') + '_' + new Date().toISOString().slice(0,10) + '.csv' };
+}
+
+/* ============================================================
+   CAMPAÑA NAVIDAD 2026
+   - 5 BC; 1 pavo por BC → 1.er AC de esa BC que cumpla meta
+   - Meta AC: ≥80% Directriz OK y ≥80% ACT TOTAL≥5 (sobre SUS PDV)
+   - Pack por AC: 3 PDV nuevos + 5 activaciones
+   - Cerca: ≥50% y faltan ≤5 PDV
+   ============================================================ */
+const CAMPANA_NAV = {
+  anio: 2026,
+  mes: 12,
+  umbralPct: 0.80,
+  cercaPct: 0.50,
+  cercaAbs: 5,
+  bonoNuevos: 3,
+  bonoAct: 5
+};
+
+function meta80(total) {
+  return Math.ceil((Number(total) || 0) * CAMPANA_NAV.umbralPct);
+}
+
+function esCercaCampana(ok, total, falta) {
+  if (total <= 0 || falta <= 0) return false;
+  return (ok / total) >= CAMPANA_NAV.cercaPct && falta <= CAMPANA_NAV.cercaAbs;
+}
+
+/** Score para ranking dentro del BC (mayor = mejor). */
+function scoreCampanaAC(r) {
+  // Prioriza cumplir ambos; luego menos faltantes; luego más % combinado
+  const elegible = (r.faltaDir === 0 && r.faltaAct === 0) ? 1000000 : 0;
+  const faltas = (r.faltaDir + r.faltaAct) * 1000;
+  const pct = (r.pctDir || 0) + (r.pctAct || 0);
+  return elegible - faltas + pct;
+}
+
+function obtenerAvanceCampanaNavidad() {
+  try {
+    const ss = SpreadsheetApp.openById(SPREADSHEET_ID);
+    regenerarSiVacia(ss);
+
+    const dataV = leerDataHoja(ss, 'Reporte Visitas PDV');
+    if (!dataV || dataV.length < 2) return { error: 'Sin Reporte Visitas PDV' };
+    const hrV = detectarHeaderRow(dataV);
+    const hV = combinarHeaders(dataV, hrV);
+    const cBC_V = findCol(hV, "BC's");
+    const cAC_V = findCol(hV, 'GERENCIA');
+    const cCod_V = findCol(hV, 'CODIGO');
+    const cDir = findCol(hV, 'ESTADO DIRECTRIZ');
+
+    const data5 = leerDataHoja(ss, 'Reporte PDV>=5');
+    if (!data5 || data5.length < 2) return { error: 'Sin Reporte PDV>=5' };
+    const hr5 = detectarHeaderRow(data5);
+    const h5 = combinarHeaders(data5, hr5);
+    const cBC_5 = findCol(h5, 'BC');
+    const cAC_5 = findCol(h5, 'GERENCIA');
+    const cCod_5 = findCol(h5, 'CODIGO');
+    const cActT = findCol(h5, 'ACT TOTAL');
+    const cActN = findCol(h5, 'ACT MES N');
+    const cAuto = findCol(h5, 'AUTOACTIVA');
+
+    const porPdv = {};
+
+    // --- Visitas ---
+    for (let i = hrV + 1; i < dataV.length; i++) {
+      const row = dataV[i];
+      if (row.every(function (c) { return c === '' || c === null || c === undefined; })) continue;
+      const cod = cCod_V >= 0 ? String(row[cCod_V] || '').trim() : '';
+      if (!cod) continue;
+      porPdv[cod] = {
+        bc: cBC_V >= 0 ? String(row[cBC_V] || '').trim() : '',
+        ac: cAC_V >= 0 ? (tokenAC(row[cAC_V]) || String(row[cAC_V] || '').trim()) : '',
+        dirOK: cDir >= 0 && String(row[cDir] || '').trim().toUpperCase() === 'OK',
+        act5OK: false,
+        actTotal: 0
+      };
+    }
+
+    // --- PDV>=5 ---
+    for (let i = hr5 + 1; i < data5.length; i++) {
+      const row = data5[i];
+      if (row.every(function (c) { return c === '' || c === null || c === undefined; })) continue;
+      const cod = cCod_5 >= 0 ? String(row[cCod_5] || '').trim() : '';
+      if (!cod) continue;
+      let actTotal = 0;
+      if (cActT >= 0) actTotal = Number(row[cActT]) || 0;
+      else {
+        const a = cActN >= 0 ? (Number(row[cActN]) || 0) : 0;
+        const au = cAuto >= 0 ? (Number(row[cAuto]) || 0) : 0;
+        actTotal = a + au;
+      }
+      if (!porPdv[cod]) {
+        porPdv[cod] = {
+          bc: cBC_5 >= 0 ? String(row[cBC_5] || '').trim() : '',
+          ac: cAC_5 >= 0 ? (tokenAC(row[cAC_5]) || String(row[cAC_5] || '').trim()) : '',
+          dirOK: false,
+          act5OK: actTotal >= 5,
+          actTotal: actTotal
+        };
+      } else {
+        porPdv[cod].act5OK = actTotal >= 5;
+        porPdv[cod].actTotal = actTotal;
+        if (!porPdv[cod].bc && cBC_5 >= 0) porPdv[cod].bc = String(row[cBC_5] || '').trim();
+        if (!porPdv[cod].ac && cAC_5 >= 0) {
+          porPdv[cod].ac = tokenAC(row[cAC_5]) || String(row[cAC_5] || '').trim();
+        }
+      }
+    }
+
+    // --- PDV nuevos → Pack por AC ---
+    // Nuevo = Fecha creación CANALES (BF) del mes de campaña
+    // AC = token AC_XXX_LAM (desde porPdv o Gerencia CANALES)
+    // actNuevos = cuántos de esos PDV tienen actTotal >= 5
+        const nuevosPorAC = {};
+    try {
+      const canales = leerHojaBaseHdr(ss, HOJAS_BASE.canales, ['Centro de Codigo', 'Sub tipo de canal']);
+      if (canales && canales.length >= 2) {
+        const hc = canales[0];
+        const cCodC = buscarColHeader(hc, 'Codigo de canal');
+        const cGerC = buscarColHeader(hc, 'Gerencia'); // col L
+
+        // *** FORZAR BF (columna 58 → índice 57) ***
+        // No usar buscarColHeader: hay otras columnas con "creación"
+        const cFechaCre = (hc.length > 57) ? 57 : -1;
+
+        console.log(
+          'Pack BF header=[' + (cFechaCre >= 0 ? String(hc[cFechaCre]) : 'N/A') +
+          '] codIdx=' + cCodC + ' gerIdx=' + cGerC
+        );
+
+        const anioRef = CAMPANA_NAV.anio; // 2026
+        const mesRef  = CAMPANA_NAV.mes;  // 12
+
+        function parseFecha(raw) {
+          if (raw === null || raw === undefined || raw === '') return null;
+
+          // Date nativo de Sheets
+          if (Object.prototype.toString.call(raw) === '[object Date]' && !isNaN(raw.getTime())) {
+            return raw;
+          }
+          // Serial numérico
+          if (typeof raw === 'number' && isFinite(raw)) {
+            return new Date(Date.UTC(1899, 11, 30) + Math.floor(raw) * 86400000);
+          }
+
+          const s = String(raw).trim();
+          // IMPORTANTE: interpretar como dd/mm/yyyy (Perú), NUNCA mm/dd
+          let m = s.match(/^(\d{1,2})[\/\-](\d{1,2})[\/\-](\d{4})/);
+          if (m) {
+            const dia = Number(m[1]);
+            const mes = Number(m[2]);
+            const anio = Number(m[3]);
+            if (mes >= 1 && mes <= 12 && dia >= 1 && dia <= 31) {
+              return new Date(anio, mes - 1, dia);
+            }
+          }
+          m = s.match(/^(\d{4})[\/\-](\d{1,2})[\/\-](\d{1,2})/);
+          if (m) return new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]));
+
+          return null; // no usar Date.parse (en US interpreta mal 10/12/2026)
+        }
+
+        function esMesCampana(d) {
+          if (!d || isNaN(d.getTime())) return false;
+          try {
+            const y  = Number(Utilities.formatDate(d, 'America/Lima', 'yyyy'));
+            const mo = Number(Utilities.formatDate(d, 'America/Lima', 'M'));
+            return y === anioRef && mo === mesRef;
+          } catch (e) {
+            return d.getFullYear() === anioRef && (d.getMonth() + 1) === mesRef;
+          }
+        }
+
+        let detectados = 0;
+        let sinAc = 0;
+        const muestras = [];
+
+        for (let i = 1; i < canales.length; i++) {
+          const row = canales[i];
+          const cod = cCodC >= 0 ? String(row[cCodC] || '').trim() : '';
+          if (!cod) continue;
+          if (cFechaCre < 0) break;
+
+          const d = parseFecha(row[cFechaCre]);
+          if (!esMesCampana(d)) continue;
+          detectados++;
+
+          // AC tokenizado: reportes primero, si no Gerencia CANALES
+          let ac = (porPdv[cod] && porPdv[cod].ac) ? String(porPdv[cod].ac).trim() : '';
+          if (!ac && cGerC >= 0) ac = tokenAC(row[cGerC]);
+          if (!ac) { sinAc++; continue; }
+
+          if (!nuevosPorAC[ac]) nuevosPorAC[ac] = { codigos: {}, con5: 0 };
+          if (nuevosPorAC[ac].codigos[cod]) continue;
+          nuevosPorAC[ac].codigos[cod] = true;
+
+          const act = (porPdv[cod] && porPdv[cod].actTotal > 0)
+            ? Number(porPdv[cod].actTotal) : 0;
+          if (act >= CAMPANA_NAV.bonoAct) nuevosPorAC[ac].con5++;
+
+          if (muestras.length < 10) {
+            muestras.push(cod + '→' + ac + '(act=' + act + ')');
+          }
+        }
+
+        console.log(
+          'Pack nuevos: detectadosMes=' + detectados +
+          ' sinAc=' + sinAc +
+          ' acs=' + Object.keys(nuevosPorAC).length +
+          ' muestras=' + muestras.join(' | ')
+        );
+      } else {
+        console.log('Pack nuevos: no se pudo leer CANALES');
+      }
+    } catch (e) {
+      console.log('PDV Nuevos (CANALES BF): ' + e);
+    }
+
+    const porAC = {};
+    Object.keys(porPdv).forEach(function (cod) {
+      const p = porPdv[cod];
+      const bc = p.bc || 'SIN BC';
+      const ac = p.ac || 'SIN AC';
+      const key = bc + '|' + ac;
+      if (!porAC[key]) porAC[key] = { bc: bc, ac: ac, total: 0, dirOK: 0, act5: 0 };
+      porAC[key].total++;
+      if (p.dirOK) porAC[key].dirOK++;
+      if (p.act5OK) porAC[key].act5++;
+    });
+
+    // Filas AC con meta sobre SUS PDV
+    let rankingAC = Object.keys(porAC).map(function (key) {
+      const r = porAC[key];
+      const metaDir = meta80(r.total);
+      const metaAct = meta80(r.total);
+      const faltaDir = Math.max(0, metaDir - r.dirOK);
+      const faltaAct = Math.max(0, metaAct - r.act5);
+      const pctDir = r.total > 0 ? Math.round(r.dirOK / r.total * 100) : 0;
+      const pctAct = r.total > 0 ? Math.round(r.act5 / r.total * 100) : 0;
+      const elegiblePavo = (faltaDir === 0 && faltaAct === 0); // cumplió 80%+80%
+
+      const bono = nuevosPorAC[r.ac] || { codigos: {}, con5: 0 };
+      const nNuevos = Object.keys(bono.codigos).length;
+      // actNuevos = cuántos PDV nuevos cumplen ≥5 activaciones
+      const actNuevos = bono.con5 || 0;
+      const faltaNuevos = Math.max(0, CAMPANA_NAV.bonoNuevos - nNuevos);       // faltan PDV nuevos
+      // faltan PDV-nuevos-con-≥5-act para llegar a 3
+      const faltaActBono = Math.max(0, CAMPANA_NAV.bonoNuevos - actNuevos);
+      // Pack OK: al menos 3 PDV nuevos que cada uno tenga ≥5 act
+      const bonoOK = actNuevos >= CAMPANA_NAV.bonoNuevos;
+      const cerca = esCercaCampana(r.dirOK, r.total, faltaDir) || esCercaCampana(r.act5, r.total, faltaAct);
+
+      return {
+        bc: r.bc, ac: r.ac, total: r.total,
+        dirOK: r.dirOK, act5: r.act5,
+        metaDir: metaDir, metaAct: metaAct,
+        faltaDir: faltaDir, faltaAct: faltaAct,
+        pctDir: pctDir, pctAct: pctAct,
+        elegiblePavo: elegiblePavo,
+        nuevos: nNuevos,
+        actNuevos: actNuevos,          // ahora es conteo de PDV (no suma de activaciones)
+        faltaNuevos: faltaNuevos,
+        faltaActBono: faltaActBono,    // cuántos PDV-con-≥5-act faltan para el pack
+        bonoOK: bonoOK,
+        cerca: cerca,
+        puesto: 0, ganadorPavo: false
+      };
+    });
+
+    // Ranking por BC → puesto y ganador del pavo (1.er elegible)
+    const porBC = {};
+    rankingAC.forEach(function (r) {
+      if (!porBC[r.bc]) porBC[r.bc] = [];
+      porBC[r.bc].push(r);
+    });
+
+    const rankingBC = [];
+    Object.keys(porBC).sort().forEach(function (bc) {
+      const lista = porBC[bc];
+      lista.sort(function (a, b) { return scoreCampanaAC(b) - scoreCampanaAC(a); });
+      lista.forEach(function (r, i) { r.puesto = i + 1; });
+
+      // 1 pavo por BC: primer AC elegible (cumplió meta); si varios, el de mejor score (ya ordenado)
+      let ganador = null;
+      for (let i = 0; i < lista.length; i++) {
+        if (lista[i].elegiblePavo) { ganador = lista[i]; break; }
+      }
+      if (ganador) ganador.ganadorPavo = true;
+
+      rankingBC.push({
+        bc: bc,
+        totalAC: lista.length,
+        ganadorAC: ganador ? ganador.ac : '',
+        pavoAsignado: !!ganador,
+        // referencia del líder actual (aunque no sea elegible aún)
+        liderAC: lista[0] ? lista[0].ac : '',
+        liderPctDir: lista[0] ? lista[0].pctDir : 0,
+        liderPctAct: lista[0] ? lista[0].pctAct : 0,
+        liderFaltaDir: lista[0] ? lista[0].faltaDir : 0,
+        liderFaltaAct: lista[0] ? lista[0].faltaAct : 0,
+        cerca: lista.some(function (x) { return x.cerca; })
+      });
+    });
+
+    // Orden final AC: por BC y puesto
+    rankingAC = [];
+    Object.keys(porBC).sort().forEach(function (bc) {
+      porBC[bc].forEach(function (r) { rankingAC.push(r); });
+    });
+
+    const textoGrupal = generarTextoGrupalCampana(rankingAC, rankingBC);
+
+    return {
+      vigencia: '01–22 dic ' + CAMPANA_NAV.anio,
+      entregaVales: '23 dic hasta 10:00 a. m.',
+      umbralPct: Math.round(CAMPANA_NAV.umbralPct * 100),
+      rankingBC: rankingBC,
+      rankingAC: rankingAC,
+      textoGrupal: textoGrupal,
+      kpis: {
+        bcTotal: rankingBC.length,
+        bcConPavo: rankingBC.filter(function (x) { return x.pavoAsignado; }).length,
+        bcCerca: rankingBC.filter(function (x) { return x.cerca && !x.pavoAsignado; }).length,
+        acTotal: rankingAC.length,
+        acCerca: rankingAC.filter(function (x) { return x.cerca; }).length,
+        acBonoOK: rankingAC.filter(function (x) { return x.bonoOK; }).length,
+        acElegiblesPavo: rankingAC.filter(function (x) { return x.elegiblePavo; }).length
+      },
+      actualizado: new Date().toLocaleString('es-PE')
+    };
+  } catch (e) {
+    return { error: String(e && e.message || e) };
+  }
+}
+
+function generarTextoGrupalCampana(rankingAC, rankingBC) {
+  const L = [];
+  L.push('🎄 *CAMPAÑA NAVIDAD — AVANCE*');
+  L.push('Pavo: 1 por cada BC → 1.er AC de esa BC que cumpla ≥80% Dir OK y ≥80% PDV con 5+ act.');
+  L.push('Pack (por AC): 3 PDV nuevos del mes · cada uno con ≥5 activaciones.');
+  L.push('Vigencia: 01–22 dic · Vales: 23 dic hasta 10:00');
+  L.push('');
+
+  L.push('*—— PREMIO PAVO (1 por BC) ——*');
+  rankingBC.forEach(function (b) {
+    if (b.pavoAsignado) {
+      L.push('✅ *' + b.bc + '*: pavo → *' + b.ganadorAC + '* (1.er puesto con meta cumplida)');
+    } else {
+      L.push((b.cerca ? '🔥' : '📌') + ' *' + b.bc + '*: sin ganador aún · líder *' + b.liderAC +
+        '* (faltan *' + b.liderFaltaDir + '* Dir · *' + b.liderFaltaAct + '* Act≥5)');
+    }
+  });
+
+  L.push('');
+  L.push('*—— RANKING AC POR BC ——*');
+  let bcActual = '';
+  rankingAC.forEach(function (a) {
+    if (a.bc !== bcActual) {
+      bcActual = a.bc;
+      L.push('');
+      L.push('_' + a.bc + '_');
+    }
+    const partes = [];
+    partes.push(a.faltaDir > 0 ? 'Dir: faltan *' + a.faltaDir + '*' : 'Dir: ✓');
+    partes.push(a.faltaAct > 0 ? '5+ act: faltan *' + a.faltaAct + '*' : '5+ act: ✓');
+    let extra = '';
+    if (a.ganadorPavo) extra = ' · 🦃 *GANA PAVO*';
+    else if (a.elegiblePavo) extra = ' · elegible';
+    if (a.bonoOK) extra += ' · 🎁 Pack OK';
+    else if (a.nuevos > 0 || a.actNuevos > 0) {
+      // nuevos/3 y cuántos de esos ya tienen ≥5 act (meta también /3)
+      extra += ' · Pack: ' + a.nuevos + '/3 nuevos, ' + a.actNuevos + '/3 con ≥5 act';
+      if (a.faltaActBono > 0) extra += ' (faltan *' + a.faltaActBono + '*)';
+    }
+    L.push((a.cerca ? '🔥 ' : '• ') + '#' + a.puesto + ' ' + a.ac + ' → ' + partes.join(' · ') +
+      ' (' + a.dirOK + '/' + a.total + ' · ' + a.act5 + '/' + a.total + ')' + extra);
+  });
+
+  L.push('');
+  L.push('_Actualizado: ' + new Date().toLocaleString('es-PE') + '_');
+  return L.join('\n');
+}
